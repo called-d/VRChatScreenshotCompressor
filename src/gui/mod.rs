@@ -73,16 +73,38 @@ const ID_JXL: i32 = 111;
 const ID_COMPRESS_ALL: i32 = 112;
 const ID_INFO: i32 = 113;
 const ID_QUALITY: i32 = 114;
+const ID_FORMAT_HELP: i32 = 115;
 const ID_ORIGINAL: i32 = 120;
 const ID_METADATA: i32 = 121;
 const ID_CANCEL_JOB: i32 = 130;
 const ID_SETTINGS: i32 = 131;
 
-const COMPRESS_CONTROLS: [i32; 5] = [ID_WEBP, ID_JXL, ID_COMPRESS_ALL, ID_INFO, ID_QUALITY];
+const COMPRESS_CONTROLS: [i32; 6] = [
+    ID_WEBP,
+    ID_JXL,
+    ID_FORMAT_HELP,
+    ID_COMPRESS_ALL,
+    ID_INFO,
+    ID_QUALITY,
+];
 const RESTORE_CONTROLS: [i32; 2] = [ID_ORIGINAL, ID_METADATA];
 
 const COMPRESS_ALL_HELP: &str =
     "VRChat のスクリーンショットフォルダの未圧縮の png ファイルを全て可逆圧縮します";
+const FORMAT_HELP: &str = "\
+出力形式の違い（VRChat スクリーンショット実測目安）
+
+■ WebP（標準・おすすめ）
+・可逆圧縮: 約 38% 削減（画質劣化なし）
+・非可逆圧縮 (q=85): 約 93% 削減・高速
+・エクスプローラや Discord・ブラウザ等でそのまま表示可能
+
+■ JPEG XL (.jxl)
+・可逆圧縮: 約 45% 削減（WebP 可逆よりさらに約 11% 小容量）
+・非可逆圧縮 (d=1.0): 約 88% 削減・高画質寄り
+・エクスプローラのサムネイル表示には Microsoft Store の
+  「JPEG XL Image Extension」（Windows 11 24H2 以降）が必要
+・SNS 等へ貼る際は「PNG に戻す」で変換して利用";
 const READY_STATUS: &str = "ファイルやフォルダをドロップしてください";
 
 struct DropRequest {
@@ -498,6 +520,7 @@ impl App {
         button("最前面", BS_OWNERDRAW, shown, ID_TOPMOST);
         button("WebP", BS_AUTORADIOBUTTON, WS_GROUP, ID_WEBP);
         button("JPEG XL", BS_AUTORADIOBUTTON, 0, ID_JXL);
+        let format_help = button("出力形式の説明", BS_OWNERDRAW, WS_GROUP, ID_FORMAT_HELP);
         button("全部圧縮する", BS_OWNERDRAW, WS_GROUP, ID_COMPRESS_ALL);
         let info = button("全部圧縮するの説明", BS_OWNERDRAW, WS_GROUP, ID_INFO);
         combo(ID_QUALITY);
@@ -521,7 +544,7 @@ impl App {
         set_checked(hwnd, ID_WEBP, format == OutputFormat::WebP);
         set_checked(hwnd, ID_JXL, format == OutputFormat::Jxl);
         self.refresh_quality();
-        self.create_tooltip(info);
+        self.create_tooltip(&[(info, COMPRESS_ALL_HELP), (format_help, FORMAT_HELP)]);
         self.apply_fonts();
         self.apply_theme();
         self.select_tab(Tab::Compress);
@@ -535,9 +558,8 @@ impl App {
         }
     }
 
-    fn create_tooltip(&self, tool: HWND) {
+    fn create_tooltip(&self, tools: &[(HWND, &str)]) {
         let hwnd = self.hwnd.get();
-        let mut text = wide(COMPRESS_ALL_HELP);
         // SAFETY: ツールチップは hwnd が所有し、hwnd と同時に破棄される。文字列は登録時にコピーされる。
         unsafe {
             let tooltip = CreateWindowExW(
@@ -554,17 +576,20 @@ impl App {
                 GetModuleHandleW(std::ptr::null()),
                 std::ptr::null(),
             );
-            let info = TTTOOLINFOW {
-                // 末尾の lpReserved を含めると、comctl32 v5 では登録に失敗する。
-                cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                hwnd,
-                uId: tool as usize,
-                lpszText: text.as_mut_ptr(),
-                ..std::mem::zeroed()
-            };
-            send(tooltip, TTM_ADDTOOLW, 0, &raw const info as LPARAM);
-            send(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP as usize, 15_000);
+            for &(tool, help) in tools {
+                let mut text = wide(help);
+                let info = TTTOOLINFOW {
+                    // 末尾の lpReserved を含めると、comctl32 v5 では登録に失敗する。
+                    cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd,
+                    uId: tool as usize,
+                    lpszText: text.as_mut_ptr(),
+                    ..std::mem::zeroed()
+                };
+                send(tooltip, TTM_ADDTOOLW, 0, &raw const info as LPARAM);
+            }
+            send(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP as usize, 20_000);
             self.tooltip.set(tooltip);
         }
     }
@@ -592,7 +617,7 @@ impl App {
             self.tooltip.get(),
             TTM_SETMAXTIPWIDTH,
             0,
-            self.scaled(300) as LPARAM,
+            self.scaled(380) as LPARAM,
         );
         drop(old);
     }
@@ -619,6 +644,7 @@ impl App {
             (ID_TOPMOST, l.topmost),
             (ID_WEBP, l.radio_webp),
             (ID_JXL, l.radio_jxl),
+            (ID_FORMAT_HELP, l.format_help),
             (ID_COMPRESS_ALL, l.compress_all),
             (ID_INFO, l.info),
             (ID_QUALITY, combo(&l.quality)),
@@ -776,6 +802,9 @@ impl App {
             ID_COMPRESS_ALL => self.scan_all(),
             ID_INFO => {
                 message_box(hwnd, COMPRESS_ALL_HELP, MB_OK | MB_ICONINFORMATION);
+            }
+            ID_FORMAT_HELP => {
+                message_box(hwnd, FORMAT_HELP, MB_OK | MB_ICONINFORMATION);
             }
             ID_CANCEL_JOB => self.cancel_job(),
             ID_SETTINGS => self.open_settings(),
@@ -1508,6 +1537,21 @@ impl App {
                         palette.accent
                     };
                     canvas.text("ⓘ", &fonts.symbol, color, rc, DT_CENTER);
+                }
+                ID_FORMAT_HELP => {
+                    let color = if pressed {
+                        palette.text
+                    } else {
+                        palette.accent
+                    };
+                    canvas.circle_text(
+                        rc,
+                        self.scaled(16),
+                        self.scaled(1).max(1),
+                        color,
+                        "?",
+                        &fonts.normal,
+                    );
                 }
                 ID_SETTINGS => {
                     framed(canvas, false);

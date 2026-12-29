@@ -396,6 +396,38 @@ impl Canvas {
         }
     }
 
+    pub fn circle_text(
+        &self,
+        rc: &RECT,
+        diameter: i32,
+        border_width: i32,
+        color: COLORREF,
+        text: &str,
+        font: &GdiObject,
+    ) {
+        let cx = (rc.left + rc.right) / 2;
+        let cy = (rc.top + rc.bottom) / 2;
+        let left = cx - diameter / 2;
+        let top = cy - diameter / 2;
+        let circle = rect(left, top, left + diameter, top + diameter);
+        let pen = GdiObject::pen(color, border_width);
+        // SAFETY: fill と同じ。ストックブラシは破棄不要で、ペンとブラシは描画後に選択解除する。
+        unsafe {
+            let old_brush = SelectObject(self.dc, GetStockObject(HOLLOW_BRUSH));
+            let old_pen = SelectObject(self.dc, pen.raw());
+            Ellipse(
+                self.dc,
+                circle.left,
+                circle.top,
+                circle.right,
+                circle.bottom,
+            );
+            SelectObject(self.dc, old_pen);
+            SelectObject(self.dc, old_brush);
+        }
+        self.text(text, font, color, &circle, DT_CENTER);
+    }
+
     pub fn focus_rect(&self, rc: &RECT) {
         // SAFETY: fill と同じ。
         unsafe {

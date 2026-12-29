@@ -4,6 +4,10 @@
 
 VRChat のスクリーンショット（PNG）を、撮影メタデータ（XMP・EXIF・ICC・PNG テキストチャンク）およびファイルの作成・更新日時を保持したまま **WebP** または **JPEG XL (`.jxl`)** へ可逆／非可逆圧縮し、必要に応じて **PNG への復元**も行える Windows 10 (1703 以降) / 11 向けシングルバイナリツールです。
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="VRChatScreenshotCompressor メイン画面" width="440">
+</p>
+
 詳細な設計仕様は [docs/spec.md](docs/spec.md) を参照してください。
 
 ## 主な特徴

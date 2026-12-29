@@ -83,7 +83,10 @@ pub enum ImageEncodingKind {
 
 impl ImageEncodingKind {
     pub fn is_lossy(self) -> bool {
-        matches!(self, ImageEncodingKind::WebPLossy | ImageEncodingKind::JxlLossy)
+        matches!(
+            self,
+            ImageEncodingKind::WebPLossy | ImageEncodingKind::JxlLossy
+        )
     }
 
     pub fn is_lossless_compressed(self) -> bool {

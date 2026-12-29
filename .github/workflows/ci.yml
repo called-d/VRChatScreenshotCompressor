@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Ensure Ninja is on PATH
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = if (Test-Path $vswhere) { & $vswhere -latest -property installationPath } else { $null }
+          $ninjaDir = if ($vsPath) { Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja' } else { $null }
+          if ($ninjaDir -and (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
+            $ninjaDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } elseif (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja --no-progress -y
+          }
+
+      - name: Verify build tools
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        shell: pwsh
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build release single binary
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Verify release binary (static CRT, OS DLLs only, embedded manifest)
+        shell: pwsh
+        run: pwsh -File scripts/verify-release-binary.ps1 target/release/VRChatScreenshotCompressor.exe
+
+      - name: Compute SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 target/release/VRChatScreenshotCompressor.exe).Hash.ToLowerInvariant()
+          "$hash  VRChatScreenshotCompressor.exe" | Set-Content -Path target/release/SHA256SUMS.txt -Encoding ascii
+          Get-Content target/release/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VRChatScreenshotCompressor-windows-x64
+          path: |
+            target/release/VRChatScreenshotCompressor.exe
+            target/release/SHA256SUMS.txt
+          retention-days: 14

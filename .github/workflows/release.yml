@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Clean Build & Release (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq 'workflow_dispatch') {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          if (-not $tag) { throw 'Release tag is empty.' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+
+      - name: Ensure Ninja is on PATH
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = if (Test-Path $vswhere) { & $vswhere -latest -property installationPath } else { $null }
+          $ninjaDir = if ($vsPath) { Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja' } else { $null }
+          if ($ninjaDir -and (Test-Path (Join-Path $ninjaDir 'ninja.exe'))) {
+            $ninjaDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          } elseif (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja --no-progress -y
+          }
+
+      - name: Verify build tools
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        shell: pwsh
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        shell: pwsh
+        run: cargo test --locked
+
+      # Release builds intentionally avoid build caches for clean, auditable provenance.
+      - name: Build release single binary (clean)
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Verify release binary (static CRT, OS DLLs only, embedded manifest)
+        shell: pwsh
+        run: pwsh -File scripts/verify-release-binary.ps1 target/release/VRChatScreenshotCompressor.exe
+
+      - name: Stage release assets and SHA-256 checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target/release/VRChatScreenshotCompressor.exe dist/VRChatScreenshotCompressor.exe
+          $hash = (Get-FileHash -Algorithm SHA256 dist/VRChatScreenshotCompressor.exe).Hash.ToLowerInvariant()
+          "$hash  VRChatScreenshotCompressor.exe" | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/VRChatScreenshotCompressor.exe
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag dist/VRChatScreenshotCompressor.exe dist/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $tag dist/VRChatScreenshotCompressor.exe dist/SHA256SUMS.txt --title "$tag" --generate-notes
+          }

@@ -377,3 +377,36 @@ pub struct ScanResult {
     pub files: Vec<PathBuf>,
     pub total_bytes: u64,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DragFileCounts {
+    pub png: usize,
+    pub webp: usize,
+    pub jxl: usize,
+    /// 配下の列挙に失敗した件数。枚数には列挙できたファイルだけを計上する。
+    pub warning_count: usize,
+}
+
+impl DragFileCounts {
+    pub fn total(self) -> usize {
+        self.png + self.webp + self.jxl
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSummary {
+    /// ルートからの相対ディレクトリ表記（ルート直下は空文字列）。
+    pub relative_path: String,
+    pub count: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderScanSummary {
+    pub root: PathBuf,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub folders: Vec<FolderSummary>,
+    /// 配下の列挙またはファイル情報の取得に失敗した件数。
+    pub warning_count: usize,
+}

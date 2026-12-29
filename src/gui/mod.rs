@@ -4,15 +4,17 @@ mod drop_target;
 mod layout;
 mod licenses;
 mod settings;
+mod summary;
 mod theme;
 mod win;
 mod worker;
 
 use crate::cli::{format_bytes, format_count};
 use crate::config::{self, ConfigStatus};
+use crate::pipeline;
 use crate::types::{
     AppConfig, AppError, AppResult, BatchSummary, CancelFlag, CompressOptions, CompressionMode,
-    OriginalFileAction, OutputFormat, RestoreOptions, ScanResult,
+    DragFileCounts, OriginalFileAction, OutputFormat, RestoreOptions, ScanResult,
 };
 use drop_target::{DropHandler, DropTargetRef};
 use layout::{CLIENT_HEIGHT, CLIENT_WIDTH, DropZone, HitTarget, Layout, Tab};
@@ -32,12 +34,14 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{
     OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
 };
+use windows_sys::Win32::System::SystemServices::{SS_NOTIFY, SS_OWNERDRAW};
 use windows_sys::Win32::UI::Controls::{
     BST_CHECKED, CDDS_PREPAINT, CDIS_DISABLED, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT,
     ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
-    TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETDELAYTIME,
-    TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_BUTTONW, WC_COMBOBOXW,
+    TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTDT_INITIAL, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
+    TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_BUTTONW,
+    WC_COMBOBOXW, WC_STATICW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -61,9 +65,11 @@ const WM_INITIAL_PATHS: u32 = WM_APP + 3;
 const HOVER_TIMER: usize = 1;
 const HOVER_POLL_MS: u32 = 50;
 const HOVER_SWITCH: Duration = Duration::from_millis(300);
-/// 処理中は、`WM_WORKER` が届かなくても完了を検知できるように通知を定期的に確認する。
+/// 処理中のアニメーションを進める。`WM_WORKER` が届かなくても完了を検知できるように、通知も確認する。
 const WORKER_TIMER: usize = 2;
-const WORKER_POLL_MS: u32 = 200;
+const WORKER_TICK_MS: u32 = 50;
+/// 進行中を示すバーが端から端まで流れるのにかかるタイマーの回数。
+const MARQUEE_TICKS: u32 = 32;
 
 const ID_TAB_COMPRESS: i32 = 100;
 const ID_TAB_RESTORE: i32 = 101;
@@ -89,8 +95,7 @@ const COMPRESS_CONTROLS: [i32; 6] = [
 ];
 const RESTORE_CONTROLS: [i32; 2] = [ID_ORIGINAL, ID_METADATA];
 
-const COMPRESS_ALL_HELP: &str =
-    "VRChat のスクリーンショットフォルダの未圧縮の png ファイルを全て可逆圧縮します";
+const COMPRESS_ALL_HELP: &str = "VRChat のスクリーンショットフォルダの未圧縮の png ファイルを全て可逆圧縮します\n（クリックでフォルダ別の未処理件数を表示）";
 const FORMAT_HELP: &str = "\
 出力形式の違い（VRChat スクリーンショット実測目安）
 
@@ -112,8 +117,16 @@ struct DropRequest {
     paths: Vec<PathBuf>,
 }
 
+/// ドラッグ中の項目に含まれる画像の集計状況。
+#[derive(Clone, Copy)]
+enum DragCount {
+    Counting,
+    Counted(DragFileCounts),
+    Failed,
+}
+
 struct Drag {
-    count: usize,
+    count: DragCount,
     target: Option<HitTarget>,
     hover: HoverSwitch,
 }
@@ -149,6 +162,9 @@ impl HoverSwitch {
 struct Job {
     cancel: CancelFlag,
     mailbox: Arc<worker::Mailbox>,
+    active_zone: DropZone,
+    /// 進行中のゾーンに表示する文言。処理中に設定が変わっても、開始時の内容を表示し続ける。
+    activity: String,
 }
 
 struct App {
@@ -162,15 +178,19 @@ struct App {
     custom_quality: Cell<CustomQuality>,
     tab: Cell<Tab>,
     drag: RefCell<Option<Drag>>,
+    drag_count: worker::Query<DragFileCounts>,
     job: RefCell<Option<Job>>,
     /// ドロップされてから処理を始めるまでの間だけ値が入る。
     dropped: Mutex<Option<DropRequest>>,
     progress: RefCell<worker::Progress>,
+    anim_tick: Cell<u32>,
     status: RefCell<String>,
     position: Cell<Option<(i32, i32)>>,
     closing: Cell<bool>,
     /// 終了確認のメッセージボックスを表示している間だけ真になる。
     confirming_close: Cell<bool>,
+    /// 未圧縮 PNG の要約を表示している間だけ真になる。
+    showing_summary: Cell<bool>,
     initial_paths: RefCell<Vec<PathBuf>>,
     drop_target: RefCell<Option<DropTargetRef>>,
     tooltip: Cell<HWND>,
@@ -191,34 +211,14 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) {
         theme::init_process_dark_mode();
 
         let (config, config_status) = config::load_config_with_status();
-        let status = if config_status == ConfigStatus::Unreadable {
-            "設定ファイルを読み込めないため、既定の設定で起動しました"
-        } else {
-            READY_STATUS
-        };
-        let app = Box::new(App {
-            hwnd: Cell::new(std::ptr::null_mut()),
-            dpi: Cell::new(96),
-            fonts: RefCell::new(Fonts::new(96)),
-            theme: WindowTheme::new(),
-            position: Cell::new(config.window_position),
-            protect_config_file: Cell::new(config_status.would_lose_content()),
-            custom_quality: Cell::new(CustomQuality::from_config(&config)),
-            config: RefCell::new(config),
-            tab: Cell::new(Tab::Compress),
-            drag: RefCell::new(None),
-            job: RefCell::new(None),
-            dropped: Mutex::new(None),
-            progress: RefCell::new(worker::Progress::default()),
-            status: RefCell::new(status.into()),
-            closing: Cell::new(false),
-            confirming_close: Cell::new(false),
-            initial_paths: RefCell::new(initial_paths),
-            drop_target: RefCell::new(None),
-            tooltip: Cell::new(std::ptr::null_mut()),
-        });
+        let app = Box::new(App::new(config, config_status, initial_paths));
         if create_window(&app) {
             let hwnd = app.hwnd.get();
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            UpdateWindow(hwnd);
+            if !app.initial_paths.borrow().is_empty() {
+                PostMessageW(hwnd, WM_INITIAL_PATHS, 0, 0);
+            }
             message_loop(hwnd);
             // GetMessageW がエラーを返した場合は、ウィンドウが App を参照したまま残っている。
             if IsWindow(hwnd) != 0 {
@@ -305,11 +305,6 @@ unsafe fn create_window(app: &App) -> bool {
         place(hwnd, &rect(x, y, x + width, y + height));
 
         app.apply_topmost();
-        ShowWindow(hwnd, SW_SHOWNORMAL);
-        UpdateWindow(hwnd);
-        if !app.initial_paths.borrow().is_empty() {
-            PostMessageW(hwnd, WM_INITIAL_PATHS, 0, 0);
-        }
         true
     }
 }
@@ -388,7 +383,7 @@ unsafe extern "system" fn window_proc(
             WM_PAINT => {
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
                 let dc = BeginPaint(hwnd, &mut ps);
-                app.paint(dc);
+                app.paint(dc, &ps.rcPaint);
                 EndPaint(hwnd, &ps);
                 0
             }
@@ -424,9 +419,11 @@ unsafe extern "system" fn window_proc(
             }
             WM_TIMER if wparam == HOVER_TIMER => {
                 app.check_hover();
+                app.receive_drag_count();
                 0
             }
             WM_TIMER if wparam == WORKER_TIMER => {
+                app.animate();
                 app.receive_worker();
                 0
             }
@@ -469,8 +466,8 @@ unsafe extern "system" fn window_proc(
 struct WindowDropHandler(HWND);
 
 impl DropHandler for WindowDropHandler {
-    fn drag_enter(&self, count: usize, pt: POINT) -> bool {
-        app_from(self.0).is_some_and(|app| app.drag_enter(count, pt))
+    fn drag_enter(&self, paths: Vec<PathBuf>, pt: POINT) -> bool {
+        app_from(self.0).is_some_and(|app| app.drag_enter(paths, pt))
     }
 
     fn drag_over(&self, pt: POINT) -> bool {
@@ -489,6 +486,38 @@ impl DropHandler for WindowDropHandler {
 }
 
 impl App {
+    fn new(config: AppConfig, config_status: ConfigStatus, initial_paths: Vec<PathBuf>) -> Self {
+        let status = if config_status == ConfigStatus::Unreadable {
+            "設定ファイルを読み込めないため、既定の設定で起動しました"
+        } else {
+            READY_STATUS
+        };
+        Self {
+            hwnd: Cell::new(std::ptr::null_mut()),
+            dpi: Cell::new(96),
+            fonts: RefCell::new(Fonts::new(96)),
+            theme: WindowTheme::new(),
+            position: Cell::new(config.window_position),
+            protect_config_file: Cell::new(config_status.would_lose_content()),
+            custom_quality: Cell::new(CustomQuality::from_config(&config)),
+            config: RefCell::new(config),
+            tab: Cell::new(Tab::Compress),
+            drag: RefCell::new(None),
+            drag_count: worker::Query::new(),
+            job: RefCell::new(None),
+            dropped: Mutex::new(None),
+            progress: RefCell::new(worker::Progress::default()),
+            anim_tick: Cell::new(0),
+            status: RefCell::new(status.into()),
+            closing: Cell::new(false),
+            confirming_close: Cell::new(false),
+            showing_summary: Cell::new(false),
+            initial_paths: RefCell::new(initial_paths),
+            drop_target: RefCell::new(None),
+            tooltip: Cell::new(std::ptr::null_mut()),
+        }
+    }
+
     fn on_create(&self, hwnd: HWND) {
         self.hwnd.set(hwnd);
         // SAFETY: hwnd は作成中の有効なウィンドウ。
@@ -520,7 +549,15 @@ impl App {
         button("最前面", BS_OWNERDRAW, shown, ID_TOPMOST);
         button("WebP", BS_AUTORADIOBUTTON, WS_GROUP, ID_WEBP);
         button("JPEG XL", BS_AUTORADIOBUTTON, 0, ID_JXL);
-        let format_help = button("出力形式の説明", BS_OWNERDRAW, WS_GROUP, ID_FORMAT_HELP);
+        // WS_DISABLED ではツールチップにマウス移動が届かない。STATIC のクリック通知は無視する。
+        let format_help = create_child(
+            hwnd,
+            WC_STATICW,
+            "出力形式の説明",
+            SS_OWNERDRAW | SS_NOTIFY | WS_GROUP,
+            0,
+            ID_FORMAT_HELP,
+        );
         button("全部圧縮する", BS_OWNERDRAW, WS_GROUP, ID_COMPRESS_ALL);
         let info = button("全部圧縮するの説明", BS_OWNERDRAW, WS_GROUP, ID_INFO);
         combo(ID_QUALITY);
@@ -589,6 +626,7 @@ impl App {
                 };
                 send(tooltip, TTM_ADDTOOLW, 0, &raw const info as LPARAM);
             }
+            send(tooltip, TTM_SETDELAYTIME, TTDT_INITIAL as usize, 250);
             send(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP as usize, 20_000);
             self.tooltip.set(tooltip);
         }
@@ -764,6 +802,9 @@ impl App {
     }
 
     fn on_command(&self, id: i32, code: u32) {
+        if self.showing_summary.get() || self.confirming_close.get() || self.closing.get() {
+            return;
+        }
         let hwnd = self.hwnd.get();
         if code == CBN_SELCHANGE && matches!(id, ID_QUALITY | ID_ORIGINAL | ID_METADATA) {
             let Some(index) = combo_selection(child(hwnd, id)) else {
@@ -800,12 +841,7 @@ impl App {
             ID_WEBP => self.set_format(OutputFormat::WebP),
             ID_JXL => self.set_format(OutputFormat::Jxl),
             ID_COMPRESS_ALL => self.scan_all(),
-            ID_INFO => {
-                message_box(hwnd, COMPRESS_ALL_HELP, MB_OK | MB_ICONINFORMATION);
-            }
-            ID_FORMAT_HELP => {
-                message_box(hwnd, FORMAT_HELP, MB_OK | MB_ICONINFORMATION);
-            }
+            ID_INFO => self.show_summary(),
             ID_CANCEL_JOB => self.cancel_job(),
             ID_SETTINGS => self.open_settings(),
             _ => {}
@@ -826,11 +862,25 @@ impl App {
         }
     }
 
+    fn show_summary(&self) {
+        // 表示中もメインウィンドウのメッセージは処理されるので、config を借用したまま開かない。
+        let config = self.config.borrow().clone();
+        self.showing_summary.set(true);
+        let resume = summary::show(self.hwnd.get(), config);
+        self.showing_summary.set(false);
+        if !resume {
+            self.stop_for_exit();
+        } else if !self.closing.get() {
+            // 表示中に完了していれば、ここで結果を表示する。
+            self.receive_worker();
+        }
+    }
+
     fn is_busy(&self) -> bool {
         self.job.borrow().is_some()
     }
 
-    fn start(&self, request: worker::Request, status: &str) {
+    fn start(&self, request: worker::Request, zone: DropZone, status: &str) {
         if self.is_busy() || self.closing.get() {
             return;
         }
@@ -838,19 +888,50 @@ impl App {
         let job = Job {
             cancel: CancelFlag::default(),
             mailbox: Arc::new(worker::Mailbox::new(hwnd)),
+            active_zone: zone,
+            activity: activity_text(&request, zone, &self.config.borrow()),
         };
+        // 通知の送信に失敗しても完了を検知できるよう、起動前にタイマーを確保する。
+        // SAFETY: hwnd はメインウィンドウ。処理完了・起動失敗・破棄時に停止する。
+        if unsafe { SetTimer(hwnd, WORKER_TIMER, WORKER_TICK_MS, None) } == 0 {
+            self.set_status("処理用タイマーを開始できませんでした");
+            return;
+        }
+        self.anim_tick.set(0);
         self.progress.replace(worker::Progress::default());
         if let Err(error) =
             worker::spawn(Arc::clone(&job.mailbox), request, Arc::clone(&job.cancel))
         {
+            // SAFETY: 直前に作成したタイマーを停止する。
+            unsafe { KillTimer(hwnd, WORKER_TIMER) };
             self.set_status(format!("処理を開始できませんでした: {error}"));
             return;
         }
         self.job.replace(Some(job));
-        // SAFETY: hwnd は有効なウィンドウ。タイマーは finish_job で止める。
-        unsafe { SetTimer(hwnd, WORKER_TIMER, WORKER_POLL_MS, None) };
         self.set_status(status);
         self.refresh_busy();
+    }
+
+    fn animate(&self) {
+        let Some(zone) = self.job.borrow().as_ref().map(|job| job.active_zone) else {
+            return;
+        };
+        let layout = self.layout();
+        if let Some(rc) = layout.zone(zone, self.tab.get()) {
+            self.anim_tick.set(self.anim_tick.get().wrapping_add(1));
+            // SAFETY: invalidate と同じ。
+            unsafe { InvalidateRect(self.hwnd.get(), &self.marquee_track(rc), 0) };
+        }
+    }
+
+    /// ゾーンの上端に沿って流れるバーの領域。
+    fn marquee_track(&self, zone: &RECT) -> RECT {
+        rect(
+            zone.left + self.scaled(16),
+            zone.top + self.scaled(8),
+            zone.right - self.scaled(16),
+            zone.top + self.scaled(12),
+        )
     }
 
     fn refresh_busy(&self) {
@@ -906,7 +987,7 @@ impl App {
                 }
             }
         };
-        self.start(request, "処理しています...");
+        self.start(request, zone, "処理しています...");
     }
 
     fn scan_all(&self) {
@@ -917,6 +998,7 @@ impl App {
         match dir {
             Some(dir) if dir.is_dir() => self.start(
                 worker::Request::Scan(dir),
+                DropZone::Lossless,
                 "未圧縮の PNG を集計しています...",
             ),
             other => {
@@ -939,8 +1021,14 @@ impl App {
             Some(job) => Arc::clone(&job.mailbox),
             None => return,
         };
-        // 終了確認の表示中に完了を処理すると、結果のダイアログが重なって開く。
-        let (progress, completion) = mailbox.take(!self.confirming_close.get());
+        // 終了確認や要約の表示中に完了を処理すると、結果のダイアログが重なって開く。
+        let modal = self.confirming_close.get() || self.showing_summary.get();
+        let (progress, completion) = mailbox.take(!modal);
+        if modal && mailbox.completion_pending() {
+            // モーダルから復帰したときに必ず receive_worker を呼ぶため、完了後は描画を続けない。
+            // SAFETY: finish_job と同じ。停止済みの場合は何も起きない。
+            unsafe { KillTimer(self.hwnd.get(), WORKER_TIMER) };
+        }
         if let Some(progress) = progress {
             // 最後の 1 枚を変換した後に、索引の更新と元ファイルのごみ箱への移動が続く。
             if progress.completed >= progress.summary.total {
@@ -1061,6 +1149,7 @@ impl App {
         }
         self.start(
             worker::Request::Restore(inputs, options),
+            DropZone::Restore,
             "処理しています...",
         );
     }
@@ -1121,7 +1210,7 @@ impl App {
 
     fn on_close(&self) {
         let hwnd = self.hwnd.get();
-        if self.closing.get() || self.confirming_close.get() {
+        if self.closing.get() || self.confirming_close.get() || self.showing_summary.get() {
             return;
         }
         if self.is_busy() {
@@ -1144,14 +1233,27 @@ impl App {
         unsafe { DestroyWindow(hwnd) };
     }
 
-    fn on_destroy(&self) {
+    fn stop_for_exit(&self) {
         // メッセージボックスを開いたまま破棄された場合に、その続きで新しい処理を始めさせない。
         self.closing.set(true);
-        if let Some(job) = &*self.job.borrow() {
+        if let Some(job) = self.job.take() {
+            job.mailbox.disconnect();
             job.cancel.store(true, Ordering::Relaxed);
         }
+        self.drag_count.cancel();
+        self.drag.take();
+        self.lock_dropped().take();
+        // SAFETY: 動いていないタイマーを止めても失敗するだけ。
+        unsafe {
+            KillTimer(self.hwnd.get(), WORKER_TIMER);
+            KillTimer(self.hwnd.get(), HOVER_TIMER);
+        }
+    }
+
+    fn on_destroy(&self) {
+        self.stop_for_exit();
         self.save_config_on_exit();
-        // SAFETY: 登録したスレッドで解除してから、保持していた参照を返す。
+        // SAFETY: ドロップ先は、登録したスレッドで解除してから保持していた参照を返す。
         unsafe {
             RevokeDragDrop(self.hwnd.get());
             self.drop_target.replace(None);
@@ -1169,14 +1271,27 @@ impl App {
     /// メッセージボックスや設定ダイアログの表示中は、親ウィンドウが無効になっている。
     fn accepts_drop(&self) -> bool {
         // SAFETY: hwnd は有効なウィンドウ。
-        !self.is_busy()
+        !self.closing.get()
+            && !self.showing_summary.get()
+            && !self.is_busy()
             && self.lock_dropped().is_none()
             && unsafe { IsWindowEnabled(self.hwnd.get()) } != 0
     }
 
-    fn drag_enter(&self, count: usize, pt: POINT) -> bool {
+    fn drag_enter(&self, paths: Vec<PathBuf>, pt: POINT) -> bool {
+        if !self.accepts_drop() {
+            return false;
+        }
+        // ネットワーク上のパスでは存在確認だけでも時間がかかるため、ファイルだけでも UI スレッドでは数えない。
+        let started = self
+            .drag_count
+            .start(move |cancel| pipeline::count_input_files_cancellable(&paths, Some(cancel)));
         self.drag.replace(Some(Drag {
-            count,
+            count: if started.is_ok() {
+                DragCount::Counting
+            } else {
+                DragCount::Failed
+            },
             target: None,
             hover: HoverSwitch::new(Instant::now()),
         }));
@@ -1187,6 +1302,7 @@ impl App {
     }
 
     fn drag_over(&self, pt: POINT) -> bool {
+        self.receive_drag_count();
         let target = self.hit_test(pt);
         let changed = match &mut *self.drag.borrow_mut() {
             Some(drag) => std::mem::replace(&mut drag.target, target) != target,
@@ -1197,6 +1313,16 @@ impl App {
         }
         self.check_hover();
         self.accepts_drop() && matches!(target, Some(HitTarget::Zone(_)))
+    }
+
+    fn receive_drag_count(&self) {
+        let Some(result) = self.drag_count.take() else {
+            return;
+        };
+        if let Some(drag) = &mut *self.drag.borrow_mut() {
+            drag.count = result.map_or(DragCount::Failed, DragCount::Counted);
+        }
+        self.invalidate();
     }
 
     fn check_hover(&self) {
@@ -1214,11 +1340,15 @@ impl App {
     fn end_drag(&self) {
         // SAFETY: 動いていないタイマーを止めても失敗するだけ。
         unsafe { KillTimer(self.hwnd.get(), HOVER_TIMER) };
+        self.drag_count.cancel();
         self.drag.replace(None);
         self.invalidate();
     }
 
     fn drop_paths(&self, paths: Vec<PathBuf>, pt: POINT) -> bool {
+        if self.drag.borrow().is_none() {
+            return false;
+        }
         self.end_drag();
         let Some(HitTarget::Zone(zone)) = self.hit_test(pt) else {
             return false;
@@ -1237,14 +1367,14 @@ impl App {
         posted
     }
 
-    fn paint(&self, dc: HDC) {
+    fn paint(&self, dc: HDC, area: &RECT) {
         let mut client = RECT::default();
         // SAFETY: client はローカル変数。
         unsafe { GetClientRect(self.hwnd.get(), &mut client) };
         let l = self.layout();
         let fonts = self.fonts.borrow();
         let palette = self.theme.current().palette;
-        paint_buffered(dc, &client, |canvas| {
+        paint_buffered(dc, area, |canvas| {
             canvas.fill(&client, palette.window_bg);
             canvas.fill(&l.header_line, palette.line);
             let label =
@@ -1323,13 +1453,26 @@ impl App {
             .filter(|d| d.target == Some(HitTarget::Zone(zone)))
             .map(|d| d.count);
         let hot = dragged.is_some() && self.accepts_drop();
+        let job = self.job.borrow();
+        let active = job.as_ref().filter(|job| job.active_zone == zone);
+        let blocked = job.is_some() && active.is_none();
 
         let (background, border, width) = if hot {
             (style.hot_bg, style.hot_border, self.scaled(3))
+        } else if active.is_some() {
+            (style.bg, style.hot_border, self.scaled(2).max(2))
+        } else if blocked {
+            (palette.window_bg, palette.line, self.scaled(1).max(1))
         } else {
             (style.bg, style.border, self.scaled(1).max(1))
         };
         canvas.round_rect(rc, background, border, width, self.scaled(8));
+        if active.is_some() {
+            let track = self.marquee_track(rc);
+            canvas.fill(&track, palette.progress_track);
+            let bar = marquee_bar(&track, self.anim_tick.get());
+            canvas.fill(&bar, style.hot_border);
+        }
 
         let title_height = self.scaled(30);
         let line_height = self.scaled(20);
@@ -1342,7 +1485,13 @@ impl App {
                 top + offset + height,
             )
         };
-        let title_color = if hot { style.hot_border } else { palette.text };
+        let title_color = if hot {
+            style.hot_border
+        } else if blocked {
+            palette.disabled_text
+        } else {
+            palette.text
+        };
         canvas.text(
             title,
             &fonts.title,
@@ -1350,25 +1499,43 @@ impl App {
             &row(0, title_height),
             DT_CENTER,
         );
-        if let Some(count) = dragged {
-            let (text, color) = if hot {
-                (
-                    drop_preview(count, zone, &self.config.borrow()),
-                    style.hot_border,
-                )
-            } else {
-                (
-                    "処理中のため、いまはドロップできません".to_owned(),
-                    palette.subtext,
-                )
-            };
+        let message = |text: &str, font: &GdiObject, color| {
             canvas.text(
-                &text,
-                &fonts.bold,
+                text,
+                font,
                 color,
                 &row(title_height, line_height * 2),
                 DT_CENTER,
             );
+        };
+        if let Some(job) = active {
+            canvas.text(
+                &job.activity,
+                &fonts.bold,
+                style.hot_border,
+                &row(title_height, line_height),
+                DT_CENTER,
+            );
+            canvas.text(
+                "完了までドロップできません",
+                &fonts.normal,
+                palette.subtext,
+                &row(title_height + line_height, line_height),
+                DT_CENTER,
+            );
+        } else if blocked {
+            message(
+                "別の変換が進行中のため受付停止中",
+                &fonts.normal,
+                palette.disabled_text,
+            );
+        } else if let Some(count) = dragged {
+            if hot {
+                let text = drop_preview(count, zone, &self.config.borrow());
+                message(&text, &fonts.bold, style.hot_border);
+            } else {
+                message("いまはドロップできません", &fonts.bold, palette.subtext);
+            }
         } else {
             for (index, line) in lines.iter().enumerate() {
                 canvas.text(
@@ -1530,15 +1697,8 @@ impl App {
                         DT_CENTER,
                     );
                 }
-                ID_INFO => {
-                    let color = if pressed {
-                        palette.text
-                    } else {
-                        palette.accent
-                    };
-                    canvas.text("ⓘ", &fonts.symbol, color, rc, DT_CENTER);
-                }
-                ID_FORMAT_HELP => {
+                ID_FORMAT_HELP | ID_INFO => {
+                    let text = if id == ID_INFO { "i" } else { "?" };
                     let color = if pressed {
                         palette.text
                     } else {
@@ -1546,11 +1706,11 @@ impl App {
                     };
                     canvas.circle_text(
                         rc,
-                        self.scaled(16),
+                        self.scaled(14),
                         self.scaled(1).max(1),
                         color,
-                        "?",
-                        &fonts.normal,
+                        text,
+                        &fonts.badge,
                     );
                 }
                 ID_SETTINGS => {
@@ -1572,7 +1732,8 @@ impl App {
                 }
             }
             if focused {
-                let inset = self.scaled(3);
+                // バッジは小さいので、内側に描くと丸と重なる。
+                let inset = if id == ID_INFO { 0 } else { self.scaled(3) };
                 canvas.focus_rect(&rect(
                     rc.left + inset,
                     rc.top + inset,
@@ -1682,16 +1843,77 @@ fn action_label(zone: DropZone, config: &AppConfig) -> String {
     }
 }
 
-fn drop_preview(count: usize, zone: DropZone, config: &AppConfig) -> String {
-    let suffix = match zone {
-        DropZone::Lossless | DropZone::Lossy => "に変換",
-        DropZone::Restore => "",
-    };
-    format!(
-        "{} 個の項目を［{}］{suffix}",
-        format_count(count),
-        action_label(zone, config)
+/// 進行中のゾーンに表示する文言。
+fn activity_text(request: &worker::Request, zone: DropZone, config: &AppConfig) -> String {
+    match request {
+        worker::Request::Scan(_) => "未圧縮 PNG を確認中...".into(),
+        worker::Request::CountPngs(..) => "既存の PNG を確認中...".into(),
+        worker::Request::Compress(..) | worker::Request::Restore(..) => {
+            format!("［{}］で変換中...", action_label(zone, config))
+        }
+    }
+}
+
+/// `track` の左端の外から右端の外まで繰り返し流れるバーのうち、`track` の中に見える部分。
+fn marquee_bar(track: &RECT, tick: u32) -> RECT {
+    let width = track.right - track.left;
+    let bar = width * 3 / 10;
+    let left =
+        track.left - bar + (width + bar) * (tick % MARQUEE_TICKS) as i32 / MARQUEE_TICKS as i32;
+    rect(
+        left.max(track.left),
+        track.top,
+        (left + bar).min(track.right),
+        track.bottom,
     )
+}
+
+/// 拡張子と設定から判定できる変換候補。ドラッグ中にはファイル本体を読み込まない。
+fn target_count(counts: DragFileCounts, zone: DropZone, config: &AppConfig) -> usize {
+    match zone {
+        DropZone::Lossless => {
+            counts.png
+                + match config.output_format {
+                    OutputFormat::WebP => counts.jxl,
+                    OutputFormat::Jxl => counts.webp,
+                }
+        }
+        DropZone::Lossy => counts.total(),
+        DropZone::Restore => {
+            let strips_png = may_strip_existing_png(&restore_options(config));
+            counts.webp + counts.jxl + if strips_png { counts.png } else { 0 }
+        }
+    }
+}
+
+fn drop_preview(count: DragCount, zone: DropZone, config: &AppConfig) -> String {
+    let counts = match count {
+        DragCount::Counting => return "対象ファイルを数えています…".into(),
+        DragCount::Counted(counts) => counts,
+        DragCount::Failed => return "変換候補を集計できませんでした".into(),
+    };
+    let count = target_count(counts, zone, config);
+    let action = action_label(zone, config);
+    let images = format_count(count);
+    if counts.warning_count > 0 {
+        return format!("一部読取失敗 / ［{action}］の候補 {images} 枚");
+    }
+    if count == 0 {
+        return "変換対象の画像ファイルがありません".into();
+    }
+    if zone == DropZone::Restore {
+        if count > counts.webp + counts.jxl {
+            let restore = format_count(counts.webp + counts.jxl);
+            let png = format_count(counts.png);
+            return format!("復元 {restore} 枚 / 既存 PNG {png} 枚はメタデータ除去を確認");
+        }
+        return format!("{images} 枚の画像を［{action}］");
+    }
+    // WebP / JPEG XL の非可逆圧縮済み画像は変換時にスキップされる。
+    if count > counts.png {
+        return format!("［{action}］への変換候補 {images} 枚");
+    }
+    format!("{images} 枚の画像を［{action}］に変換")
 }
 
 fn original_action(replace: bool) -> OriginalFileAction {
@@ -1731,6 +1953,162 @@ fn may_strip_existing_png(options: &RestoreOptions) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn with_hidden_window(test: impl FnOnce(&App)) {
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                // SAFETY: App が解放される前に同じスレッドで破棄する。
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        // Unreadable にして、テスト終了時にユーザーの設定ファイルを更新させない。
+        let app = App::new(AppConfig::default(), ConfigStatus::Unreadable, Vec::new());
+        // SAFETY: 非表示のウィンドウを同じスレッド上で作成・破棄する。
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES,
+            });
+            assert!(create_window(&app));
+        }
+        let _window = Window(app.hwnd.get());
+        test(&app);
+    }
+
+    #[test]
+    fn format_help_accepts_mouse_messages_without_taking_focus() {
+        use windows_sys::Win32::UI::Controls::{TTM_GETTOOLINFOW, TTM_RELAYEVENT};
+        use windows_sys::Win32::UI::Shell::{
+            DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
+        };
+
+        unsafe extern "system" fn observe(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            data: usize,
+        ) -> LRESULT {
+            // SAFETY: TTM_RELAYEVENT は MSG を指す。data は登録解除まで生存する Cell。
+            unsafe {
+                if msg == TTM_RELAYEVENT && (*(lp as *const MSG)).message == WM_MOUSEMOVE {
+                    (*(data as *const Cell<bool>)).set(true);
+                }
+                DefSubclassProc(hwnd, msg, wp, lp)
+            }
+        }
+
+        let relayed = Cell::new(false);
+        // SAFETY: 各ハンドルとテキストバッファは同期メッセージの処理中に有効。
+        with_hidden_window(|app| unsafe {
+            let hwnd = app.hwnd.get();
+            let help = child(hwnd, ID_FORMAT_HELP);
+            let style = GetWindowLongW(help, GWL_STYLE) as u32;
+            let enabled = IsWindowEnabled(help);
+            let hit = send(help, WM_NCHITTEST, 0, 0);
+            let expected = wide(FORMAT_HELP);
+            let mut text = vec![0u16; expected.len().max(1024)];
+            let mut tool = TTTOOLINFOW {
+                cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+                hwnd,
+                uId: help as usize,
+                lpszText: text.as_mut_ptr(),
+                ..std::mem::zeroed()
+            };
+            let registered = send(
+                app.tooltip.get(),
+                TTM_GETTOOLINFOW,
+                0,
+                &raw mut tool as LPARAM,
+            );
+            let tip = app.tooltip.get();
+            SetWindowSubclass(tip, Some(observe), 0, &raw const relayed as usize);
+            send(help, WM_MOUSEMOVE, 0, 0);
+            RemoveWindowSubclass(tip, Some(observe), 0);
+            send(help, WM_LBUTTONDOWN, 1, 0);
+            send(help, WM_LBUTTONUP, 0, 0);
+            let focused = GetFocus();
+
+            assert_ne!(enabled, 0);
+            assert_eq!(style & (WS_TABSTOP | WS_DISABLED), 0);
+            assert_eq!(hit, HTCLIENT as isize);
+            assert_ne!(focused, help);
+            assert_ne!(registered, 0);
+            assert_ne!(tool.uFlags & TTF_SUBCLASS, 0);
+            assert!(relayed.get(), "ホバーがツールチップに通知される");
+            assert!(text.starts_with(&expected));
+        });
+    }
+
+    #[test]
+    fn leave_and_drop_clear_the_pending_drag_and_hover_timer() {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+
+        with_hidden_window(|app| {
+            let hwnd = app.hwnd.get();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("a.png"), b"abc").unwrap();
+            let paths = vec![dir.path().to_owned()];
+            let zone = app.layout().zone_lossless;
+            let mut pt = POINT {
+                x: zone.left + 1,
+                y: zone.top + 1,
+            };
+            // SAFETY: pt はローカル変数。ウィンドウとタイマーはテストが所有する。
+            unsafe {
+                assert_ne!(ClientToScreen(hwnd, &mut pt), 0);
+                assert!(app.drag_enter(paths.clone(), pt));
+                app.end_drag();
+                assert!(app.drag.borrow().is_none());
+                assert_eq!(KillTimer(hwnd, HOVER_TIMER), 0);
+
+                assert!(app.drag_enter(paths.clone(), pt));
+                let until = Instant::now() + Duration::from_secs(10);
+                while matches!(
+                    app.drag.borrow().as_ref().unwrap().count,
+                    DragCount::Counting
+                ) {
+                    assert!(Instant::now() < until);
+                    send(hwnd, WM_TIMER, HOVER_TIMER, 0);
+                    std::thread::yield_now();
+                }
+                assert!(matches!(
+                    app.drag.borrow().as_ref().unwrap().count,
+                    DragCount::Counted(DragFileCounts { png: 1, .. })
+                ));
+                assert!(app.drop_paths(paths.clone(), pt));
+                assert!(app.drag.borrow().is_none());
+                assert_eq!(KillTimer(hwnd, HOVER_TIMER), 0);
+                assert!(!app.drag_enter(paths, pt));
+            }
+        });
+    }
+
+    #[test]
+    fn summary_defers_completion_and_stops_animation_until_resume() {
+        with_hidden_window(|app| {
+            let hwnd = app.hwnd.get();
+            app.start_zone(DropZone::Lossless, Vec::new());
+            app.showing_summary.set(true);
+            let mailbox = Arc::clone(&app.job.borrow().as_ref().unwrap().mailbox);
+            let until = Instant::now() + Duration::from_secs(10);
+            while !mailbox.completion_pending() {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+            send(hwnd, WM_TIMER, WORKER_TIMER, 0);
+            assert_eq!(app.anim_tick.get(), 1);
+            assert!(app.is_busy() && mailbox.completion_pending());
+            // SAFETY: メインウィンドウはこのテストが所有する。
+            assert_eq!(unsafe { KillTimer(hwnd, WORKER_TIMER) }, 0);
+            app.showing_summary.set(false);
+            app.receive_worker();
+            assert!(!app.is_busy() && !mailbox.completion_pending());
+            assert!(app.accepts_drop());
+        });
+    }
 
     #[test]
     fn hovering_an_inactive_tab_switches_after_300ms() {
@@ -1797,19 +2175,116 @@ mod tests {
     #[test]
     fn drop_preview_describes_the_action() {
         let mut config = AppConfig::default();
+        let counted = |png, webp, jxl| {
+            DragCount::Counted(DragFileCounts {
+                png,
+                webp,
+                jxl,
+                warning_count: 0,
+            })
+        };
         assert_eq!(
-            drop_preview(3, DropZone::Lossless, &config),
-            "3 個の項目を［可逆 WebP］に変換"
+            drop_preview(counted(3, 5, 0), DropZone::Lossless, &config),
+            "3 枚の画像を［可逆 WebP］に変換"
+        );
+        assert_eq!(
+            drop_preview(counted(1, 1, 0), DropZone::Lossy, &config),
+            "［非可逆 WebP (q=85)］への変換候補 2 枚"
         );
         config.output_format = OutputFormat::Jxl;
         assert_eq!(
-            drop_preview(1200, DropZone::Lossy, &config),
-            "1,200 個の項目を［非可逆 JPEG XL (d=1.0)］に変換"
+            drop_preview(counted(1200, 0, 0), DropZone::Lossy, &config),
+            "1,200 枚の画像を［非可逆 JPEG XL (d=1.0)］に変換"
         );
         assert_eq!(
-            drop_preview(2, DropZone::Restore, &config),
-            "2 個の項目を［PNG に戻す］"
+            drop_preview(counted(0, 1, 1), DropZone::Restore, &config),
+            "2 枚の画像を［PNG に戻す］"
         );
+        assert_eq!(
+            drop_preview(counted(0, 0, 1), DropZone::Lossless, &config),
+            "変換対象の画像ファイルがありません"
+        );
+        assert_eq!(
+            drop_preview(DragCount::Counting, DropZone::Lossless, &config),
+            "対象ファイルを数えています…"
+        );
+        assert_eq!(
+            drop_preview(DragCount::Failed, DropZone::Restore, &config),
+            "変換候補を集計できませんでした"
+        );
+        config.restore_keep_metadata = false;
+        config.restore_replace_original = true;
+        assert!(
+            drop_preview(counted(3, 1, 1), DropZone::Restore, &config)
+                .contains("復元 2 枚 / 既存 PNG 3 枚")
+        );
+        let partial = DragCount::Counted(DragFileCounts {
+            warning_count: 1,
+            ..Default::default()
+        });
+        assert!(drop_preview(partial, DropZone::Lossless, &config).contains("一部読取失敗"));
+    }
+
+    #[test]
+    fn target_count_depends_on_zone_and_config() {
+        let counts = DragFileCounts {
+            png: 100,
+            webp: 10,
+            jxl: 1,
+            warning_count: 0,
+        };
+        for (output_format, lossless) in [(OutputFormat::WebP, 101), (OutputFormat::Jxl, 110)] {
+            let config = AppConfig {
+                output_format,
+                ..AppConfig::default()
+            };
+            assert_eq!(target_count(counts, DropZone::Lossless, &config), lossless);
+            assert_eq!(target_count(counts, DropZone::Lossy, &config), 111);
+        }
+        for (keep_metadata, replace, expected) in [
+            (true, true, 11),
+            (true, false, 11),
+            (false, false, 11),
+            (false, true, 111),
+        ] {
+            let config = AppConfig {
+                restore_keep_metadata: keep_metadata,
+                restore_replace_original: replace,
+                ..AppConfig::default()
+            };
+            assert_eq!(target_count(counts, DropZone::Restore, &config), expected);
+        }
+    }
+
+    #[test]
+    fn activity_describes_the_running_request() {
+        let config = AppConfig::default();
+        let compress = worker::Request::Compress(Vec::new(), CompressOptions::default());
+        assert_eq!(
+            activity_text(&compress, DropZone::Lossy, &config),
+            "［非可逆 WebP (q=85)］で変換中..."
+        );
+        let scan = worker::Request::Scan(PathBuf::new());
+        assert_eq!(
+            activity_text(&scan, DropZone::Lossless, &config),
+            "未圧縮 PNG を確認中..."
+        );
+    }
+
+    #[test]
+    fn marquee_bar_moves_right_inside_the_track() {
+        let track = rect(28, 92, 412, 96);
+        let bars: Vec<RECT> = (0..MARQUEE_TICKS).map(|t| marquee_bar(&track, t)).collect();
+        for bar in &bars {
+            assert!(track.left <= bar.left && bar.left <= bar.right && bar.right <= track.right);
+            assert_eq!((bar.top, bar.bottom), (track.top, track.bottom));
+        }
+        assert!(
+            bars.windows(2)
+                .all(|pair| pair[0].right < pair[1].right || pair[0].left < pair[1].left)
+        );
+        assert_eq!(marquee_bar(&track, MARQUEE_TICKS).right, bars[0].right);
+        assert_eq!(marquee_bar(&track, u32::MAX).left, bars[31].left);
     }
 
     #[test]

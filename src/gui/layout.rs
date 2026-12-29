@@ -101,10 +101,10 @@ impl Layout {
 
             format_label: rect(left, s(49), left + s(60), s(75)),
             radio_webp: rect(left + s(62), s(49), left + s(126), s(75)),
-            radio_jxl: rect(left + s(130), s(49), left + s(210), s(75)),
-            format_help: rect(left + s(212), s(49), left + s(238), s(75)),
-            compress_all: rect(right - s(144), s(49), right - s(32), s(75)),
-            info: rect(right - s(28), s(49), right, s(75)),
+            radio_jxl: rect(left + s(130), s(49), left + s(200), s(75)),
+            format_help: rect(left + s(200), s(44), left + s(218), s(62)),
+            compress_all: rect(right - s(134), s(49), right - s(20), s(75)),
+            info: rect(right - s(18), s(44), right, s(62)),
             zone_lossless: rect(left, zones_top, right, middle),
             zone_lossy,
             quality_label: rect(
@@ -136,23 +136,26 @@ impl Layout {
         }
     }
 
+    /// `tab` に表示されているゾーンの領域。別のタブのゾーンなら `None`。
+    pub fn zone(&self, zone: DropZone, tab: Tab) -> Option<&RECT> {
+        match (tab, zone) {
+            (Tab::Compress, DropZone::Lossless) => Some(&self.zone_lossless),
+            (Tab::Compress, DropZone::Lossy) => Some(&self.zone_lossy),
+            (Tab::Restore, DropZone::Restore) => Some(&self.zone_restore),
+            _ => None,
+        }
+    }
+
     pub fn hit_test(&self, pt: POINT, active: Tab) -> Option<HitTarget> {
-        let zones: &[(DropZone, &RECT)] = match active {
-            Tab::Compress => &[
-                (DropZone::Lossless, &self.zone_lossless),
-                (DropZone::Lossy, &self.zone_lossy),
-            ],
-            Tab::Restore => &[(DropZone::Restore, &self.zone_restore)],
-        };
         if contains(&self.tab_compress, pt) {
             Some(HitTarget::Tab(Tab::Compress))
         } else if contains(&self.tab_restore, pt) {
             Some(HitTarget::Tab(Tab::Restore))
         } else {
-            zones
-                .iter()
-                .find(|(_, rc)| contains(rc, pt))
-                .map(|(zone, _)| HitTarget::Zone(*zone))
+            [DropZone::Lossless, DropZone::Lossy, DropZone::Restore]
+                .into_iter()
+                .find(|&zone| self.zone(zone, active).is_some_and(|rc| contains(rc, pt)))
+                .map(HitTarget::Zone)
         }
     }
 }
@@ -191,6 +194,7 @@ mod tests {
             let (w, h) = (scale(CLIENT_WIDTH, dpi), scale(CLIENT_HEIGHT, dpi));
             let l = Layout::new(w, h, dpi);
             let common = [
+                &l.header_line,
                 &l.tab_compress,
                 &l.tab_restore,
                 &l.topmost,
@@ -220,6 +224,12 @@ mod tests {
             assert_disjoint("圧縮", &[&common[..], &compress].concat(), w, h);
             assert_disjoint("復元", &[&common[..], &restore].concat(), w, h);
             assert!(l.quality.bottom < l.zone_lossy.bottom && l.quality.top > l.zone_lossy.top);
+
+            let size = |rc: &RECT| (rc.right - rc.left, rc.bottom - rc.top);
+            assert_eq!(size(&l.format_help), size(&l.info));
+            for (badge, target) in [(&l.format_help, &l.radio_jxl), (&l.info, &l.compress_all)] {
+                assert!(badge.left >= target.right && badge.top < target.top);
+            }
         }
     }
 

@@ -927,6 +927,91 @@ fn jsonl_failure_keeps_source_and_long_paths_support_atomic_moves() {
 }
 
 #[test]
+fn drag_and_folder_scans_share_the_pipeline_file_selection() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("2026-11/写真")).unwrap();
+    fs::create_dir(root.join("2026-12")).unwrap();
+    for name in [
+        "a.PNG",
+        "b.original.png",
+        "c.VRC-ORIGINAL.PNG",
+        "d.txt",
+        "x.JXL",
+        "2026-12/z.png",
+        "2026-12/a.PnG",
+        "2026-11/写真/a.png",
+        "2026-11/d.WeBp",
+    ] {
+        fs::write(root.join(name), b"abc").unwrap();
+    }
+    let counts = count_input_files_cancellable(
+        &[root.into(), root.join("a.PNG"), root.join("2026-12")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        counts,
+        DragFileCounts {
+            png: 4,
+            webp: 1,
+            jxl: 1,
+            warning_count: 0
+        }
+    );
+
+    let summary = scan_uncompressed_pngs_by_folder(root, None).unwrap();
+    let scan = scan_uncompressed_pngs(root).unwrap();
+    assert_eq!(summary.root, std::path::absolute(root).unwrap());
+    assert_eq!(summary.total_files, scan.files.len());
+    assert_eq!(summary.total_bytes, scan.total_bytes);
+    assert_eq!(summary.warning_count, 0);
+    let rows: Vec<_> = summary
+        .folders
+        .iter()
+        .map(|f| (f.relative_path.as_str(), f.count, f.total_bytes))
+        .collect();
+    assert_eq!(
+        rows,
+        [("2026-12", 2, 6), (r"2026-11\写真", 1, 3), ("", 1, 3)]
+    );
+}
+
+#[test]
+fn scan_distinguishes_empty_missing_and_cancelled_inputs() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let missing = root.join("missing");
+    assert!(
+        scan_uncompressed_pngs_by_folder(root, None)
+            .unwrap()
+            .folders
+            .is_empty()
+    );
+    let file = fixture(root);
+    let inputs = [file.clone(), missing.clone()];
+    assert!(matches!(
+        count_input_files_cancellable(&inputs, None),
+        Err(AppError::Io(_))
+    ));
+    for path in [&file, &missing] {
+        assert!(matches!(
+            scan_uncompressed_pngs_by_folder(path, None),
+            Err(AppError::Io(_))
+        ));
+    }
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert!(matches!(
+        count_input_files_cancellable(&inputs, Some(cancel.clone())),
+        Err(AppError::Cancelled)
+    ));
+    assert!(matches!(
+        scan_uncompressed_pngs_by_folder(&missing, Some(cancel)),
+        Err(AppError::Cancelled)
+    ));
+}
+
+#[test]
 fn inaccessible_subdirectory_is_a_warning_and_does_not_skip_siblings() {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
@@ -954,6 +1039,14 @@ fn inaccessible_subdirectory_is_a_warning_and_does_not_skip_siblings() {
     );
     one(summary);
     assert_eq!(scan_uncompressed_pngs(dir.path()).unwrap().files, [visible]);
+    let counts = count_input_files_cancellable(&[dir.path().to_owned()], None).unwrap();
+    assert_eq!((counts.png, counts.warning_count), (1, 1));
+    let folders = scan_uncompressed_pngs_by_folder(dir.path(), None).unwrap();
+    assert_eq!((folders.total_files, folders.warning_count), (1, 1));
+    assert!(matches!(
+        scan_uncompressed_pngs_by_folder(&hidden, None),
+        Err(AppError::Io(_))
+    ));
 }
 
 #[test]

@@ -111,7 +111,7 @@ impl Palette {
         control_border: rgb(0xB4BEC8),
         text: rgb(0x1F2933),
         subtext: rgb(0x5B6770),
-        disabled_text: rgb(0xA0A8B0),
+        disabled_text: rgb(0x868F98),
         line: rgb(0xD5DCE3),
         accent: rgb(0x3A7BD5),
         accent_light: rgb(0xE6F0FA),
@@ -484,6 +484,7 @@ mod tests {
                 ("text/pressed", p.text, p.surface_pressed, 4.5),
                 ("subtext/window", p.subtext, p.window_bg, 4.5),
                 ("subtext/surface", p.subtext, p.surface_bg, 4.5),
+                ("disabled/window", p.disabled_text, p.window_bg, 3.0),
                 ("accent/window", p.accent, p.window_bg, 3.0),
                 ("accent/accent_light", p.accent, p.accent_light, 3.0),
                 ("tooltip", p.tooltip_text, p.tooltip_bg, 4.5),
@@ -492,6 +493,7 @@ mod tests {
                 pairs.push(("text/zone", p.text, zone.bg, 4.5));
                 pairs.push(("subtext/zone", p.subtext, zone.bg, 4.5));
                 pairs.push(("hot text/zone", zone.hot_border, zone.hot_bg, 3.0));
+                pairs.push(("busy text/zone", zone.hot_border, zone.bg, 3.0));
             }
             for (name, foreground, background, minimum) in pairs {
                 let ratio = contrast(foreground, background);

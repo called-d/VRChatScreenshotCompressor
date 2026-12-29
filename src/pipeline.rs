@@ -116,6 +116,91 @@ pub fn scan_uncompressed_pngs_cancellable(
     Ok(ScanResult { files, total_bytes })
 }
 
+/// 変換時と同じ規則で重複とバックアップを除き、拡張子別に候補を集計する。
+/// 明示された入力を列挙できなければ変換時と同様にエラーとし、配下の失敗は警告として返す。
+pub fn count_input_files_cancellable(
+    inputs: &[PathBuf],
+    cancel: Option<CancelFlag>,
+) -> AppResult<DragFileCounts> {
+    let mut warnings = Vec::new();
+    let mut counts = DragFileCounts::default();
+    for path in enumerate(inputs, cancel.as_ref(), &mut warnings)? {
+        check_cancel(cancel.as_ref())?;
+        match extension(&path).as_str() {
+            "png" => counts.png += 1,
+            "webp" => counts.webp += 1,
+            "jxl" => counts.jxl += 1,
+            _ => {}
+        }
+    }
+    counts.warning_count = warnings.len();
+    check_cancel(cancel.as_ref())?;
+    Ok(counts)
+}
+
+/// ルートを開けない場合はエラー。配下の一部を読めない場合は集計済みの結果と警告件数を返す。
+pub fn scan_uncompressed_pngs_by_folder(
+    root: &Path,
+    cancel: Option<CancelFlag>,
+) -> AppResult<FolderScanSummary> {
+    check_cancel(cancel.as_ref())?;
+    let abs_root = std::path::absolute(root)?;
+    if !fs::metadata(&abs_root)?.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
+    }
+    let mut warnings = Vec::new();
+    let mut by_folder: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    let mut total_files = 0usize;
+    let mut total_bytes = 0u64;
+    let mut metadata_errors = 0;
+    for path in enumerate(
+        std::slice::from_ref(&abs_root),
+        cancel.as_ref(),
+        &mut warnings,
+    )? {
+        check_cancel(cancel.as_ref())?;
+        if extension(&path) != "png" {
+            continue;
+        }
+        let bytes = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => {
+                metadata_errors += 1;
+                continue;
+            }
+        };
+        let rel = path
+            .parent()
+            .and_then(|parent| parent.strip_prefix(&abs_root).ok())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entry = by_folder.entry(rel).or_default();
+        entry.0 += 1;
+        entry.1 += bytes;
+        total_files += 1;
+        total_bytes += bytes;
+    }
+    check_cancel(cancel.as_ref())?;
+    // BTreeMap を逆順にたどると新しい月が先頭、ルート直下（空文字列）が末尾になる。
+    let mut folders = Vec::with_capacity(by_folder.len());
+    for (relative_path, (count, total_bytes)) in by_folder.into_iter().rev() {
+        check_cancel(cancel.as_ref())?;
+        folders.push(FolderSummary {
+            relative_path,
+            count,
+            total_bytes,
+        });
+    }
+    check_cancel(cancel.as_ref())?;
+    Ok(FolderScanSummary {
+        root: abs_root,
+        total_files,
+        total_bytes,
+        folders,
+        warning_count: warnings.len() + metadata_errors,
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Task<'a> {
     Compress(&'a CompressOptions),

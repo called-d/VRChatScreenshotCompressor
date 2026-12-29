@@ -17,7 +17,7 @@ const IID_IDROP_TARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_0000000
 
 /// ドラッグ操作の通知先。座標はスクリーン座標で、戻り値はその位置でドロップできるかどうか。
 pub trait DropHandler {
-    fn drag_enter(&self, count: usize, pt: POINT) -> bool;
+    fn drag_enter(&self, paths: Vec<PathBuf>, pt: POINT) -> bool;
     fn drag_over(&self, pt: POINT) -> bool;
     fn drag_leave(&self);
     /// 戻り値は、パスを受け取って処理を予約できたかどうか。
@@ -58,7 +58,17 @@ struct DropTarget {
     vtbl: *const DropTargetVtbl,
     refs: AtomicU32,
     has_files: Cell<bool>,
+    /// GetData や ReleaseStgMedium から再入した操作を識別する。登録解除後は None。
+    generation: Cell<Option<u64>>,
     handler: Box<dyn DropHandler>,
+}
+
+impl DropTarget {
+    fn next_operation(&self) -> Option<u64> {
+        let next = self.generation.get()?.wrapping_add(1);
+        self.generation.set(Some(next));
+        Some(next)
+    }
 }
 
 /// 生成時の参照を 1 つ保持し、破棄時に Release する。
@@ -70,6 +80,7 @@ impl DropTargetRef {
             vtbl: &VTBL,
             refs: AtomicU32::new(1),
             has_files: Cell::new(false),
+            generation: Cell::new(Some(0)),
             handler,
         });
         Self(Box::into_raw(target).cast())
@@ -82,8 +93,12 @@ impl DropTargetRef {
 
 impl Drop for DropTargetRef {
     fn drop(&mut self) {
+        // OLE 側に参照が残っても、再利用された HWND の USERDATA を参照させない。
         // SAFETY: new で得た参照を 1 回だけ返す。
-        unsafe { release(self.0) };
+        unsafe {
+            target(self.0).generation.set(None);
+            release(self.0);
+        }
     }
 }
 
@@ -144,10 +159,24 @@ unsafe extern "system" fn drag_enter(
     // SAFETY: OLE が有効な IDataObject と effect を渡す。
     unsafe {
         let target = target(this);
-        let count = with_hdrop(data, file_count).unwrap_or(0);
-        target.has_files.set(count > 0);
-        let accepted = count > 0 && target.handler.drag_enter(count, point(pt));
-        set_effect(effect, accepted);
+        let Some(generation) = target.next_operation() else {
+            set_effect(effect, false);
+            return S_OK;
+        };
+        if target.has_files.replace(false) {
+            target.handler.drag_leave();
+        }
+        let paths = with_hdrop(data, file_paths).unwrap_or_default();
+        if target.generation.get() != Some(generation) {
+            set_effect(effect, false);
+            return S_OK;
+        }
+        target.has_files.set(!paths.is_empty());
+        let accepted = !paths.is_empty() && target.handler.drag_enter(paths, point(pt));
+        set_effect(
+            effect,
+            accepted && target.generation.get() == Some(generation),
+        );
     }
     S_OK
 }
@@ -161,7 +190,11 @@ unsafe extern "system" fn drag_over(
     // SAFETY: drag_enter と同じ。
     unsafe {
         let target = target(this);
-        let accepted = target.has_files.get() && target.handler.drag_over(point(pt));
+        let generation = target.generation.get();
+        let accepted = generation.is_some()
+            && target.has_files.get()
+            && target.handler.drag_over(point(pt))
+            && target.generation.get() == generation;
         set_effect(effect, accepted);
     }
     S_OK
@@ -171,8 +204,10 @@ unsafe extern "system" fn drag_leave(this: *mut c_void) -> HRESULT {
     // SAFETY: drag_enter と同じ。
     unsafe {
         let target = target(this);
-        target.has_files.set(false);
-        target.handler.drag_leave();
+        if target.next_operation().is_some() {
+            target.has_files.set(false);
+            target.handler.drag_leave();
+        }
     }
     S_OK
 }
@@ -187,13 +222,21 @@ unsafe extern "system" fn drop_files(
     // SAFETY: drag_enter と同じ。
     unsafe {
         let target = target(this);
-        target.has_files.set(false);
+        let Some(generation) = target.next_operation() else {
+            set_effect(effect, false);
+            return S_OK;
+        };
         let copyable = !effect.is_null() && *effect & DROPEFFECT_COPY != 0;
         let paths = if copyable {
             with_hdrop(data, file_paths).unwrap_or_default()
         } else {
             Vec::new()
         };
+        if target.generation.get() != Some(generation) {
+            set_effect(effect, false);
+            return S_OK;
+        }
+        target.has_files.set(false);
         let accepted = if paths.is_empty() {
             target.handler.drag_leave();
             false
@@ -288,11 +331,12 @@ mod tests {
     struct Recorder(Rc<Log>);
 
     impl DropHandler for Recorder {
-        fn drag_enter(&self, count: usize, pt: POINT) -> bool {
+        fn drag_enter(&self, paths: Vec<PathBuf>, pt: POINT) -> bool {
+            let names: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
             self.0
                 .events
                 .borrow_mut()
-                .push(format!("enter {count} {},{}", pt.x, pt.y));
+                .push(format!("enter {} {},{}", names.join("|"), pt.x, pt.y));
             true
         }
         fn drag_over(&self, pt: POINT) -> bool {
@@ -312,6 +356,7 @@ mod tests {
         vtbl: *const DataObjectVtbl,
         refs: AtomicU32,
         paths: Vec<&'static str>,
+        leave_during_get_data: *mut c_void,
     }
 
     unsafe extern "system" fn fake_query_interface(
@@ -355,7 +400,11 @@ mod tests {
         medium: *mut STGMEDIUM,
     ) -> HRESULT {
         unsafe {
-            let paths = &(*this.cast::<FakeDataObject>()).paths;
+            let data = &*this.cast::<FakeDataObject>();
+            if !data.leave_during_get_data.is_null() {
+                drag_leave(data.leave_during_get_data);
+            }
+            let paths = &data.paths;
             if (*format).cfFormat != CF_HDROP || paths.is_empty() {
                 return E_NOINTERFACE;
             }
@@ -407,6 +456,7 @@ mod tests {
             vtbl: &FAKE_VTBL,
             refs: AtomicU32::new(1),
             paths,
+            leave_during_get_data: std::ptr::null_mut(),
         }
     }
 
@@ -453,7 +503,10 @@ mod tests {
             (vtbl.drop)(this, data, 0, POINTL { x: 1, y: 1 }, &mut effect);
             assert_eq!(effect, DROPEFFECT_COPY);
         }
-        assert_eq!(*log.events.borrow(), ["enter 2 -30,40"]);
+        assert_eq!(
+            *log.events.borrow(),
+            [r"enter C:\写真\a b.png|D:\folder -30,40"]
+        );
         assert_eq!(
             *log.paths.borrow(),
             [
@@ -487,6 +540,30 @@ mod tests {
             assert_eq!(log.paths.borrow().len(), 1);
         }
         assert_eq!(data.refs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn reentrant_leave_invalidates_enter_and_drop() {
+        let log = Rc::new(Log::default());
+        let target = DropTargetRef::new(Box::new(Recorder(Rc::clone(&log))));
+        let this = target.as_raw();
+        let mut data = fake(vec![r"C:\a.png"]);
+        data.leave_during_get_data = this;
+        let raw = (&raw mut data).cast::<c_void>();
+        unsafe {
+            for operation in [drag_enter, drop_files] {
+                let mut effect = DROPEFFECT_COPY;
+                operation(this, raw, 0, POINTL::default(), &mut effect);
+                assert_eq!(effect, DROPEFFECT_NONE);
+            }
+            assert_eq!(*log.events.borrow(), ["leave", "leave"]);
+            assert!(log.paths.borrow().is_empty());
+            add_ref(this);
+            drop(target);
+            drag_leave(this);
+            assert_eq!(log.events.borrow().len(), 2);
+            release(this);
+        }
     }
 
     #[test]

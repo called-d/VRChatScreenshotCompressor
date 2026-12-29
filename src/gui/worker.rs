@@ -6,6 +6,7 @@ use crate::types::{
     AppError, AppResult, BatchSummary, CancelFlag, CompressOptions, FileOutcome, FileProgressEvent,
     ProgressCallback, RestoreOptions, ScanResult,
 };
+use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -54,13 +55,14 @@ struct MailboxState {
     progress_changed: bool,
     completion: Option<Completion>,
     wake_pending: bool,
+    disconnected: bool,
 }
 
 impl Mailbox {
     pub fn new(hwnd: HWND) -> Self {
         let window = hwnd as isize;
         Self::with_wake(move || {
-            // SAFETY: ポインタは渡さない。ウィンドウが破棄済みなら失敗するだけ。
+            // SAFETY: ポインタは渡さない。WM_DESTROY で通知先を切り離す。
             unsafe { PostMessageW(window as HWND, WM_WORKER, 0, 0) != 0 }
         })
     }
@@ -90,9 +92,18 @@ impl Mailbox {
     }
 
     fn notify(&self, state: &mut MailboxState) {
-        if !state.wake_pending {
+        if !state.disconnected && !state.wake_pending {
             state.wake_pending = (self.wake)();
         }
+    }
+
+    /// 強制終了中に HWND が別のウィンドウへ再利用されても、そこへ通知を送らない。
+    pub fn disconnect(&self) {
+        self.lock().disconnected = true;
+    }
+
+    pub fn completion_pending(&self) -> bool {
+        self.lock().completion.is_some()
     }
 
     /// 前回から変化した進捗と、完了通知を取り出す。
@@ -150,15 +161,7 @@ fn run(request: Request, mailbox: &Arc<Mailbox>, cancel: CancelFlag) -> Completi
 }
 
 fn count_pngs(inputs: &[PathBuf], cancel: &CancelFlag) -> AppResult<usize> {
-    let mut count = 0;
-    for input in inputs {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(AppError::Cancelled);
-        }
-        let scan = pipeline::scan_uncompressed_pngs_cancellable(input, Some(Arc::clone(cancel)))?;
-        count += scan.files.len();
-    }
-    Ok(count)
+    Ok(pipeline::count_input_files_cancellable(inputs, Some(Arc::clone(cancel)))?.png)
 }
 
 /// パニック時も完了通知を必ず残し、UI が処理中のまま戻らなくなるのを防ぐ。
@@ -168,6 +171,61 @@ fn guarded<T>(run: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
             "処理中に内部エラーが発生しました",
         )))
     })
+}
+
+/// UI スレッドが所有する。開始ごとに受信側を交換するため、キャンセルと送信が
+/// 競合しても別の世代の結果を受け取ることはない。
+pub struct Query<T> {
+    pending: RefCell<Option<Pending<T>>>,
+}
+
+struct Pending<T> {
+    cancel: CancelFlag,
+    result: std::sync::mpsc::Receiver<AppResult<T>>,
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl<T: Send + 'static> Query<T> {
+    pub fn new() -> Self {
+        Self {
+            pending: RefCell::new(None),
+        }
+    }
+
+    pub fn start(
+        &self,
+        run: impl FnOnce(CancelFlag) -> AppResult<T> + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.cancel();
+        let cancel = CancelFlag::default();
+        let flag = Arc::clone(&cancel);
+        let (sender, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("query".into())
+            .spawn(move || {
+                if !flag.load(Ordering::Acquire) {
+                    let _ = sender.send(guarded(|| run(flag)));
+                }
+            })?;
+        self.pending.replace(Some(Pending { cancel, result }));
+        Ok(())
+    }
+
+    pub fn cancel(&self) {
+        self.pending.take();
+    }
+
+    pub fn take(&self) -> Option<AppResult<T>> {
+        let mut pending = self.pending.borrow_mut();
+        let result = pending.as_ref()?.result.try_recv().ok()?;
+        pending.take();
+        Some(result)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -371,6 +429,10 @@ mod tests {
 
         mailbox.report(&converted_event(1, COUNT, 0, 0));
         assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        mailbox.disconnect();
+        mailbox.take(true);
+        mailbox.complete(finished());
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -402,6 +464,10 @@ mod tests {
         assert_eq!(count(&[dir.path().join("b.webp")]).unwrap(), 0);
         assert_eq!(count(&[dir.path().join("a.png"), sub]).unwrap(), 2);
         assert_eq!(count(&[dir.path().to_path_buf()]).unwrap(), 2);
+        assert_eq!(
+            count(&[dir.path().to_owned(), dir.path().join("a.png")]).unwrap(),
+            2
+        );
 
         cancel.store(true, Ordering::Relaxed);
         assert!(matches!(
@@ -435,6 +501,58 @@ mod tests {
         assert!(text.contains("エラー: 10 件") && text.contains("ほか 2 件"));
         assert!(text.find("エラー").unwrap() < text.find("警告: 1 件").unwrap());
         assert!(text.contains("・0.png: 壊れている") && !text.contains("8.png"));
+    }
+
+    #[test]
+    fn query_delivers_only_the_latest_result() {
+        use std::sync::mpsc;
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let query = Query::<u32>::new();
+        let (release, blocked) = mpsc::channel::<()>();
+        let (flag_sender, flag) = mpsc::channel();
+        query
+            .start(move |cancel| {
+                flag_sender.send(cancel).unwrap();
+                let _ = blocked.recv();
+                Ok(1)
+            })
+            .unwrap();
+        let first = flag.recv_timeout(TIMEOUT).unwrap();
+        assert!(query.take().is_none());
+
+        query.start(|_| Ok(2)).unwrap();
+        assert!(first.load(Ordering::Acquire), "再開始で前の処理を中止する");
+        release.send(()).unwrap();
+        let until = std::time::Instant::now() + TIMEOUT;
+        loop {
+            if let Some(result) = query.take() {
+                assert_eq!(result.unwrap(), 2);
+                break;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert!(query.take().is_none());
+
+        query.start(|_| Ok(3)).unwrap();
+        query.cancel();
+        assert!(query.take().is_none());
+    }
+
+    #[test]
+    fn dropping_a_query_cancels_it() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let query = Query::<()>::new();
+        query
+            .start(move |cancel| {
+                sender.send(cancel).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let cancel = receiver.recv().unwrap();
+        drop(query);
+        assert!(cancel.load(Ordering::Acquire));
     }
 
     #[test]

@@ -190,6 +190,8 @@ pub struct Fonts {
     pub bold: GdiObject,
     pub title: GdiObject,
     pub symbol: GdiObject,
+    /// 丸で囲んだ `?` と `i`。
+    pub badge: GdiObject,
 }
 
 impl Fonts {
@@ -200,15 +202,20 @@ impl Fonts {
             bold: create_font(face, 10, FW_BOLD as i32, dpi),
             title: create_font(face, 14, FW_BOLD as i32, dpi),
             symbol: create_font(w!("Segoe UI Symbol"), 11, FW_NORMAL as i32, dpi),
+            badge: create_font(face, 8, FW_BOLD as i32, dpi),
         }
     }
 }
 
 fn create_font(face: PCWSTR, points: i32, weight: i32, dpi: i32) -> GdiObject {
+    create_font_px(face, (points * dpi + 36) / 72, weight)
+}
+
+fn create_font_px(face: PCWSTR, height: i32, weight: i32) -> GdiObject {
     // SAFETY: face は静的な NUL 終端文字列。
     GdiObject(unsafe {
         CreateFontW(
-            -((points * dpi + 36) / 72),
+            -height,
             0,
             0,
             0,
@@ -229,6 +236,26 @@ fn create_font(face: PCWSTR, points: i32, weight: i32, dpi: i32) -> GdiObject {
 /// Yu Gothic UI がインストールされていない環境では Meiryo UI を使う。
 fn ui_font_face() -> PCWSTR {
     let face = w!("Yu Gothic UI");
+    if is_font_installed(face, &["Yu Gothic UI", "游ゴシック UI"]) {
+        face
+    } else {
+        w!("Meiryo UI")
+    }
+}
+
+/// 全角が半角のちょうど 2 倍の幅になる等幅フォントと、その半角 1 文字の幅。
+pub fn mono_font(dpi: i32) -> (GdiObject, i32) {
+    let mut face = w!("BIZ UDGothic");
+    if !is_font_installed(face, &["BIZ UDGothic", "BIZ UDゴシック"]) {
+        face = w!("MS Gothic");
+    }
+    // 高さが奇数だと、半角の幅が丸められて全角と桁が揃わない。
+    let half = (10 * dpi + 72) / 144;
+    (create_font_px(face, half * 2, FW_NORMAL as i32), half)
+}
+
+/// `names` は、表示言語によって変わる実際のフォント名の候補。
+fn is_font_installed(face: PCWSTR, names: &[&str]) -> bool {
     let font = create_font(face, 9, FW_NORMAL as i32, 96);
     let mut actual = [0u16; 64];
     // SAFETY: メモリ DC はこの中で破棄し、フォントの選択もその前に解除する。
@@ -241,11 +268,7 @@ fn ui_font_face() -> PCWSTR {
         len
     };
     let actual = String::from_utf16_lossy(&actual[..(len.max(1) - 1) as usize]);
-    if matches!(actual.as_str(), "Yu Gothic UI" | "游ゴシック UI") {
-        face
-    } else {
-        w!("Meiryo UI")
-    }
+    names.contains(&actual.as_str())
 }
 
 /// メモリ DC に描画してから一度に転送する。`area` は `target` 上の座標。
@@ -440,6 +463,28 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_width_text_is_twice_as_wide_in_the_mono_font() {
+        for dpi in [96, 120, 144, 168, 192] {
+            let (font, half) = mono_font(dpi);
+            let width = |text: &str| {
+                let text: Vec<u16> = text.encode_utf16().collect();
+                let mut size = SIZE::default();
+                // SAFETY: メモリ DC はこの中で破棄し、フォントの選択もその前に解除する。
+                unsafe {
+                    let dc = CreateCompatibleDC(std::ptr::null_mut());
+                    let old = SelectObject(dc, font.raw());
+                    GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size);
+                    SelectObject(dc, old);
+                    DeleteDC(dc);
+                }
+                size.cx
+            };
+            assert_eq!(width("2026-12"), half * 7, "{dpi}");
+            assert_eq!(width("直下…枚"), half * 8, "{dpi}");
+        }
+    }
 
     #[test]
     fn scaling_rounds_to_nearest_pixel() {

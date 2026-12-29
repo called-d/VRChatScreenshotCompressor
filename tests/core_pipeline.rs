@@ -1,0 +1,624 @@
+use std::fs;
+use tempfile::tempdir;
+use vrchat_screenshot_compressor::{formats::*, types::*};
+
+const FORMATS: [OutputFormat; 2] = [OutputFormat::WebP, OutputFormat::Jxl];
+
+fn image() -> DecodedImage {
+    let mut rgba: Vec<_> = (0..1024u32)
+        .flat_map(|i| {
+            [
+                (i * 7) as u8,
+                (i / 3) as u8,
+                (i / 4) as u8,
+                if i % 5 == 0 { 80 } else { 255 },
+            ]
+        })
+        .collect();
+    rgba[..4].copy_from_slice(&[123, 45, 67, 0]);
+    DecodedImage {
+        width: 32,
+        height: 32,
+        rgba,
+        has_alpha: true,
+    }
+}
+
+#[test]
+fn codec_headers_and_transparent_rgb() {
+    let dir = tempdir().unwrap();
+    for format in FORMATS {
+        for mode in [CompressionMode::Lossless, CompressionMode::Lossy] {
+            let p = dir.path().join("image").with_extension(format.extension());
+            let img = image();
+            let b = encode_image(
+                &img,
+                &ImageMetadata::default(),
+                &CompressOptions {
+                    format,
+                    mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            fs::write(&p, &b).unwrap();
+            let (decoded, _, kind) = decode_image(&p).unwrap();
+            assert_eq!(kind.is_lossy(), mode == CompressionMode::Lossy, "{kind:?}");
+            assert!(decoded.has_alpha);
+            if mode == CompressionMode::Lossless {
+                assert_eq!(decoded.rgba[..4], [123, 45, 67, 0]);
+                assert!(decoded == img);
+            }
+            if format == OutputFormat::Jxl {
+                let pos = b.windows(4).position(|s| s == b"jxlc").unwrap();
+                fs::write(&p, &b[pos + 4..]).unwrap();
+                assert_eq!(probe_image(&p).unwrap(), kind);
+                assert!(decode_image(&p).unwrap().0 == decoded);
+            }
+        }
+    }
+}
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+use vrchat_screenshot_compressor::{metadata::*, pipeline::*, recycle_bin::*};
+
+fn exif(big: bool) -> Vec<u8> {
+    let short = |n: u16| {
+        if big {
+            n.to_be_bytes()
+        } else {
+            n.to_le_bytes()
+        }
+    };
+    let long = |n: u32| {
+        if big {
+            n.to_be_bytes()
+        } else {
+            n.to_le_bytes()
+        }
+    };
+    let mut b = if big { b"MM".to_vec() } else { b"II".to_vec() };
+    b.extend(short(42));
+    b.extend(long(8));
+    b.extend(short(1));
+    b.extend(short(0x8769));
+    b.extend(short(4));
+    b.extend(long(1));
+    b.extend(long(26));
+    b.extend(long(0));
+    b.extend(short(3));
+    for (tag, ty, n, offset) in [(0x9003, 2, 20, 68), (0x920a, 5, 1, 88), (0x829d, 5, 1, 96)] {
+        b.extend(short(tag));
+        b.extend(short(ty));
+        b.extend(long(n));
+        b.extend(long(offset));
+    }
+    b.extend(long(0));
+    b.extend(b"2026:12:01 02:03:04\0");
+    for n in [350, 10, 28, 10] {
+        b.extend(long(n))
+    }
+    b
+}
+
+fn metadata() -> ImageMetadata {
+    let xmp = r#"<rdf:RDF><rdf:Description vrc:WorldID="wrld_123" vrc:WorldDisplayName="夜 &amp; &#x661F; &lt;&#65;&gt;" vrc:AuthorID='usr_123' xmp:CreateDate="2020-01-02T03:04:05Z"><dc:creator><rdf:Seq><rdf:li>A &quot;B&quot; &apos;C&apos;</rdf:li></rdf:Seq></dc:creator><xmp:CreatorTool>VRChat</xmp:CreatorTool></rdf:Description></rdf:RDF>"#;
+    let t = PngTextChunk {
+        kind: PngTextKind::Text,
+        keyword: "Description".into(),
+        text: "VRCX café".into(),
+        compression_flag: 0,
+        compression_method: 0,
+        language_tag: String::new(),
+        translated_keyword: String::new(),
+    };
+    let z = PngTextChunk {
+        kind: PngTextKind::Ztxt,
+        keyword: "Author".into(),
+        compression_flag: 1,
+        ..t.clone()
+    };
+    let i = PngTextChunk {
+        kind: PngTextKind::Itxt,
+        keyword: "Comment".into(),
+        language_tag: "ja".into(),
+        translated_keyword: "コメント".into(),
+        text: "テスト".into(),
+        ..z.clone()
+    };
+    ImageMetadata {
+        xmp: Some(xmp.as_bytes().to_vec()),
+        exif: Some(exif(false)),
+        icc_profile: Some((0..251).collect()),
+        png_text_chunks: vec![t, z, i],
+        orig_sha256: None,
+    }
+}
+
+fn fixture(dir: &Path) -> PathBuf {
+    let path = dir.join("VRChat_2026-12-27_23-59-24.425_32x32.png");
+    fs::write(
+        &path,
+        png_codec::encode(&image(), &metadata(), true).unwrap(),
+    )
+    .unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1691234567))
+        .unwrap();
+    path
+}
+
+fn options(format: OutputFormat) -> CompressOptions {
+    CompressOptions {
+        format,
+        force: true,
+        original_action: OriginalFileAction::Delete,
+        ..Default::default()
+    }
+}
+fn restore() -> RestoreOptions {
+    RestoreOptions {
+        recycle_lookup: false,
+        original_action: OriginalFileAction::Delete,
+        ..Default::default()
+    }
+}
+fn one(s: BatchSummary) {
+    assert!(
+        s.errors.is_empty() && s.failed == 0 && s.converted == 1,
+        "{s:?}"
+    )
+}
+fn records(dir: &Path) -> Vec<MetadataJsonlRecord> {
+    fs::read_to_string(dir.join("metadata.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+fn times(p: &Path) -> (SystemTime, SystemTime) {
+    let m = fs::metadata(p).unwrap();
+    (m.created().unwrap(), m.modified().unwrap())
+}
+
+#[test]
+fn lossless_pipeline_is_bit_exact_and_preserves_both_times() {
+    for f in FORMATS {
+        let d = tempdir().unwrap();
+        let p = fixture(d.path());
+        let before = times(&p);
+        let out = p.with_extension(f.extension());
+        one(run_compress(std::slice::from_ref(&p), &options(f), None, None).unwrap());
+        assert!(!p.exists());
+        assert_eq!(before, times(&out));
+        assert!(decode_image(&out).unwrap().0 == image());
+        one(run_restore(&[out], &restore(), None, None).unwrap());
+        assert_eq!(before, times(&p));
+        let (img, m, _) = decode_image(&p).unwrap();
+        assert!(img == image());
+        assert_eq!(m, metadata());
+        assert_eq!(records(d.path())[0].mode, "lossless");
+    }
+}
+
+#[test]
+fn two_stage_metadata_and_index() {
+    for f in FORMATS {
+        let d = tempdir().unwrap();
+        let p = fixture(d.path());
+        let original_bytes = fs::metadata(&p).unwrap().len();
+        let out = p.with_extension(f.extension());
+        let mut o = options(f);
+        one(run_compress(std::slice::from_ref(&p), &o, None, None).unwrap());
+        let initial = records(d.path()).remove(0);
+        assert_eq!(initial.orig_bytes, original_bytes);
+        assert_eq!(initial.orig_sha256.as_ref().unwrap().len(), 64);
+        assert_eq!(initial.mode, "lossless");
+        assert!(initial.captured_at.starts_with("2026-12-01T02:03:04"));
+        let v = initial.vrc.as_ref().unwrap();
+        assert_eq!(v.world_id.as_deref(), Some("wrld_123"));
+        assert_eq!(v.world_name.as_deref(), Some("夜 & 星 <A>"));
+        assert_eq!(v.author_id.as_deref(), Some("usr_123"));
+        assert_eq!(v.author_name.as_deref(), Some("A \"B\" 'C'"));
+        assert_eq!(v.creator_tool.as_deref(), Some("VRChat"));
+        assert_eq!(
+            initial.png_text.as_ref().unwrap()["Description"],
+            "VRCX café"
+        );
+        assert_eq!(initial.exif.as_ref().unwrap().focal_length_mm, Some(35.0));
+        assert_eq!(initial.exif.as_ref().unwrap().f_number, Some(2.8));
+        assert_eq!(initial.exif, parse_exif(&exif(true)));
+        o.mode = CompressionMode::Lossy;
+        one(run_compress(std::slice::from_ref(&out), &o, None, None).unwrap());
+        let mut expected = metadata();
+        expected.orig_sha256 = initial.orig_sha256.clone();
+        assert_eq!(read_metadata_only(&out).unwrap().0, expected);
+        let second = records(d.path()).remove(0);
+        assert_eq!(second.mode, "lossy");
+        assert_eq!(second.orig_bytes, initial.orig_bytes);
+        assert_eq!(second.orig_sha256, initial.orig_sha256);
+        assert_eq!(second.vrc, initial.vrc);
+        let mut partial = second.clone();
+        partial.orig_bytes = 1;
+        partial.orig_sha256 = None;
+        partial.vrc = None;
+        partial.exif = None;
+        partial.png_text = None;
+        upsert_metadata_jsonl(d.path(), &[partial]).unwrap();
+        assert_eq!(records(d.path()), vec![second]);
+        let mut r = restore();
+        r.original_action = OriginalFileAction::Keep;
+        one(run_restore(std::slice::from_ref(&out), &r, None, None).unwrap());
+        assert_eq!(read_metadata_only(&p).unwrap().0, metadata());
+        assert_eq!(records(d.path())[0].mode, "restored_from_lossy");
+        fs::remove_file(&p).unwrap();
+        r.keep_metadata = false;
+        one(run_restore(&[out], &r, None, None).unwrap());
+        assert_eq!(decode_image(&p).unwrap().1, ImageMetadata::default());
+    }
+}
+
+fn skipped(p: &Path, o: &CompressOptions, reason: SkipReason) {
+    let s = run_compress(
+        &[p.to_owned()],
+        o,
+        Some(Arc::new(move |ev| {
+            assert!(
+                matches!(ev.outcome,FileOutcome::Skipped{reason:r} if r==reason),
+                "{ev:?}"
+            )
+        })),
+        None,
+    )
+    .unwrap();
+    assert_eq!(s.skipped, 1);
+    if reason == SkipReason::OutputConflict {
+        assert!(!s.warnings.is_empty())
+    }
+}
+#[test]
+fn lossy_sources_and_same_format() {
+    for f in FORMATS {
+        let d = tempdir().unwrap();
+        let p = fixture(d.path());
+        let q = p.with_extension(f.extension());
+        let mut o = options(f);
+        one(run_compress(&[p], &o, None, None).unwrap());
+        skipped(&q, &o, SkipReason::AlreadyTargetFormat);
+        o.mode = CompressionMode::Lossy;
+        o.original_action = OriginalFileAction::Keep;
+        let original = fs::read(&q).unwrap();
+        one(run_compress(std::slice::from_ref(&q), &o, None, None).unwrap());
+        assert_eq!(
+            fs::read(q.with_extension(format!("original.{}", f.extension()))).unwrap(),
+            original
+        );
+        for target in FORMATS {
+            o.format = target;
+            for mode in [CompressionMode::Lossless, CompressionMode::Lossy] {
+                o.mode = mode;
+                skipped(&q, &o, SkipReason::LossyInputSkipped);
+            }
+        }
+    }
+}
+
+#[test]
+fn dry_run_conflicts_and_size_guard() {
+    for f in FORMATS {
+        let d = tempdir().unwrap();
+        let p = d.path().join("tiny.PNG");
+        let img = DecodedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 255],
+            has_alpha: false,
+        };
+        let b = png_codec::encode(&img, &Default::default(), false).unwrap();
+        fs::write(&p, &b).unwrap();
+        let out = p.with_extension(f.extension());
+        let mut o = options(f);
+        o.dry_run = true;
+        skipped(&p, &o, SkipReason::DryRun);
+        o.dry_run = false;
+        o.force = false;
+        skipped(&p, &o, SkipReason::SizeNotReduced);
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(&p).unwrap(), b);
+        fs::write(&out, b"do not overwrite").unwrap();
+        o.force = true;
+        skipped(&p, &o, SkipReason::OutputConflict);
+        assert_eq!(fs::read(&out).unwrap(), b"do not overwrite");
+        fs::remove_file(&out).unwrap();
+        let tmp = out.with_extension(format!("{}.tmp", f.extension()));
+        fs::write(&tmp, b"owned by another worker").unwrap();
+        skipped(&p, &o, SkipReason::OutputConflict);
+        assert_eq!(fs::read(&tmp).unwrap(), b"owned by another worker");
+        fs::remove_file(tmp).unwrap();
+        one(run_compress(&[p], &o, None, None).unwrap());
+        assert!(decode_image(&out).unwrap().0 == img);
+    }
+}
+
+#[test]
+fn indexing_is_idempotent_and_recovers_valid_lines() {
+    let d = tempdir().unwrap();
+    let p = fixture(d.path());
+    let before = (times(&p), fs::read(&p).unwrap());
+    let index =
+        || one(run_index(&[d.path().to_owned()], &IndexOptions::default(), None, None).unwrap());
+    index();
+    let file = d.path().join("metadata.jsonl");
+    let rows = fs::read(&file).unwrap();
+    index();
+    assert_eq!(fs::read(&file).unwrap(), rows);
+    let mut writer = fs::OpenOptions::new().append(true).open(&file).unwrap();
+    writer.write_all(b"{broken\n").unwrap();
+    drop(writer);
+    upsert_metadata_jsonl(d.path(), &[]).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), rows);
+    assert!(
+        fs::read_dir(d.path())
+            .unwrap()
+            .any(|f| f.unwrap().path().extension().unwrap() == "bak")
+    );
+    assert_eq!(before, (times(&p), fs::read(&p).unwrap()));
+}
+
+#[test]
+fn recycle_headers_and_thumbnail() {
+    let path = r"C:\写真\VRChat.png";
+    let wide: Vec<_> = path.encode_utf16().chain(Some(0)).collect();
+    for version in [1u64, 2] {
+        let mut b = version.to_le_bytes().to_vec();
+        b.extend(456u64.to_le_bytes());
+        b.extend(133000000000000000u64.to_le_bytes());
+        if version == 2 {
+            b.extend((wide.len() as u32).to_le_bytes())
+        }
+        for w in &wide {
+            b.extend(w.to_le_bytes())
+        }
+        if version == 1 {
+            b.resize(544, 0)
+        }
+        let e = parse_recycle_i_file(&b).unwrap();
+        assert_eq!(e.original_path, Path::new(path));
+        assert_eq!(e.original_size, 456);
+        assert_eq!(e.deleted_filetime, 133000000000000000);
+        assert!(parse_recycle_i_file(&b[..b.len() - 1]).is_none());
+    }
+    let a = image();
+    let mut b = a.clone();
+    for c in &mut b.rgba {
+        *c = c.saturating_sub(3)
+    }
+    let thumb = compute_thumbnail_16x16(&a);
+    assert!(thumbnails_similar(&thumb, &compute_thumbnail_16x16(&b)));
+    b.rgba.fill(255);
+    assert!(!thumbnails_similar(&thumb, &compute_thumbnail_16x16(&b)));
+}
+
+#[test]
+fn cancellation_finishes_started_files_and_indexes_only_those() {
+    let dir = tempdir().unwrap();
+    let source = fixture(dir.path());
+    for i in 0..15 {
+        fs::copy(&source, dir.path().join(format!("{i}.png"))).unwrap();
+    }
+    let scan = scan_uncompressed_pngs(dir.path()).unwrap();
+    assert_eq!(scan.files.len(), 16);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let events = Arc::new(Mutex::new(vec![]));
+    let e = events.clone();
+    let s = run_compress(
+        &scan.files,
+        &options(OutputFormat::WebP),
+        Some(Arc::new(move |ev| {
+            flag.store(true, Ordering::Release);
+            e.lock().unwrap().push(ev.completed)
+        })),
+        Some(cancel),
+    )
+    .unwrap();
+    assert!((1..=4).contains(&s.converted), "{s:?}");
+    assert_eq!(
+        *events.lock().unwrap(),
+        (1..=s.converted).collect::<Vec<_>>()
+    );
+    assert_eq!(records(dir.path()).len(), s.converted);
+    assert_eq!(
+        scan_uncompressed_pngs(dir.path()).unwrap().files.len(),
+        16 - s.converted
+    );
+}
+#[test]
+fn png_color_types_transparency_and_compressed_xmp() {
+    use png::{BitDepth::*, ColorType::*};
+    let d = tempdir().unwrap();
+    let p = d.path().join("sample.png");
+    let cases: &[(_, _, &[u8], _, _)] = &[
+        (Rgb, Eight, &[23, 24, 25], [23, 24, 25, 255], false),
+        (Rgba, Eight, &[23, 24, 25, 255], [23, 24, 25, 255], true),
+        (Grayscale, One, &[128], [255, 255, 255, 255], false),
+        (Grayscale, Four, &[32], [34, 34, 34, 255], false),
+        (GrayscaleAlpha, Eight, &[200, 0], [200, 200, 200, 0], true),
+        (Indexed, One, &[128], [123, 45, 67, 0], true),
+    ];
+    for &(color, depth, data, expected, alpha) in cases {
+        let mut b = Vec::new();
+        let mut encoder = png::Encoder::new(&mut b, 1, 1);
+        encoder.set_color(color);
+        encoder.set_depth(depth);
+        if color == Indexed {
+            encoder.set_palette(&[255, 255, 255, 123, 45, 67]);
+            encoder.set_trns(&[255, 0]);
+        }
+        let mut w = encoder.write_header().unwrap();
+        w.write_image_data(data).unwrap();
+        w.finish().unwrap();
+        fs::write(&p, b).unwrap();
+        let img = decode_image(&p).unwrap().0;
+        assert_eq!(img.rgba, expected);
+        assert_eq!(img.has_alpha, alpha);
+    }
+    let mut b = Vec::new();
+    let mut enc = png::Encoder::new(&mut b, 1, 1);
+    enc.set_color(Grayscale);
+    enc.set_depth(Sixteen);
+    enc.write_header()
+        .unwrap()
+        .write_image_data(&[255, 1])
+        .unwrap();
+    fs::write(&p, b).unwrap();
+    assert!(matches!(decode_image(&p), Err(AppError::Unsupported(_))));
+    let mut m = metadata();
+    let xmp = m.xmp.take().unwrap();
+    let mut t = m.png_text_chunks.pop().unwrap();
+    t.keyword = "XML:com.adobe.xmp".into();
+    t.text = String::from_utf8(xmp.clone()).unwrap();
+    m.png_text_chunks.push(t);
+    let b = png_codec::encode(&image(), &m, true).unwrap();
+    fs::write(&p, &b).unwrap();
+    assert_eq!(read_metadata_only(&p).unwrap().0.xmp, Some(xmp));
+    fs::write(p.with_extension("webp"), b).unwrap();
+    assert!(matches!(
+        probe_image(&p.with_extension("webp")),
+        Err(AppError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn rejects_animated_webp_and_bad_padding() {
+    let d = tempdir().unwrap();
+    let p = d.path().join("x.webp");
+    let mut b = webp_codec::encode(&image(), &metadata(), true, 85.0).unwrap();
+    assert_eq!(b[20], 0x3c);
+    b[20] |= 2;
+    fs::write(&p, &b).unwrap();
+    assert!(matches!(probe_image(&p), Err(AppError::Unsupported(_))));
+    b[20] &= !2;
+    let icc = b.windows(4).position(|w| w == b"ICCP").unwrap();
+    b[icc + 8 + 251] = 1;
+    fs::write(&p, b).unwrap();
+    assert!(matches!(probe_image(&p), Err(AppError::WebP(_))));
+}
+
+#[test]
+fn split_jxl_codestream_and_lossless_transcoding() {
+    let d = tempdir().unwrap();
+    let p = d.path().join("test.jxl");
+    let b = jxl_codec::encode(&image(), &metadata(), true, 1.0).unwrap();
+    let start = b.windows(4).position(|s| s == b"jxlc").unwrap();
+    let stream = &b[start + 4..];
+    let (left, right) = stream.split_at(stream.len() / 2);
+    let mut split = b[..start - 4].to_vec();
+    for (index, part) in [(0u32, left), (0x80000001, right)] {
+        split.extend((part.len() as u32 + 12).to_be_bytes());
+        split.extend(b"jxlp");
+        split.extend(index.to_be_bytes());
+        split.extend(part);
+    }
+    fs::write(&p, split).unwrap();
+    assert_eq!(probe_image(&p).unwrap(), ImageEncodingKind::JxlLossless);
+    let webp = p.with_extension("webp");
+    one(run_compress(
+        std::slice::from_ref(&p),
+        &options(OutputFormat::WebP),
+        None,
+        None,
+    )
+    .unwrap());
+    assert_eq!(probe_image(&webp).unwrap(), ImageEncodingKind::WebPLossless);
+    one(run_compress(&[webp], &options(OutputFormat::Jxl), None, None).unwrap());
+    let (img, m, _) = decode_image(&p).unwrap();
+    assert!(img == image());
+    assert_eq!(m, metadata());
+}
+
+#[test]
+fn filename_dates_xmp_fallback_and_sort_order() {
+    let d = tempdir().unwrap();
+    let png = png_codec::encode(&image(), &metadata(), false).unwrap();
+    for name in [
+        "VRChat_2025-12-31_20-11-23.400_32x32.png",
+        "VRChat_32x32_2024-02-29_10-09-08.123.png",
+    ] {
+        fs::write(d.path().join(name), &png).unwrap();
+    }
+    for name in ["b.png", "a.png"] {
+        let m=ImageMetadata{xmp:Some(br#"<rdf:Description photoshop:DateCreated='2024-01-01T11:12:13+09:00' dc:creator="A &amp; B"/>"#.to_vec()),..Default::default()};
+        fs::write(
+            d.path().join(name),
+            png_codec::encode(&image(), &m, true).unwrap(),
+        )
+        .unwrap();
+    }
+    let s = run_index(&[d.path().to_owned()], &IndexOptions::default(), None, None).unwrap();
+    assert_eq!(s.converted, 4);
+    let r = records(d.path());
+    assert_eq!(r[0].file, "a.png");
+    assert_eq!(r[1].file, "b.png");
+    assert_eq!(r[0].captured_at, "2024-01-01T11:12:13+09:00");
+    assert_eq!(
+        r[0].vrc.as_ref().unwrap().author_name.as_deref(),
+        Some("A & B")
+    );
+    assert!(r[2].captured_at.starts_with("2024-02-29T10:09:08.123"));
+    assert!(r[3].captured_at.starts_with("2025-12-31T20:11:23.400"));
+    assert!(r[3].vrc.is_none() && r[3].exif.is_none() && r[3].png_text.is_none());
+}
+#[test]
+fn external_jxl_compressed_boxes() {
+    use jpegxl_rs::{encode::Metadata, encoder_builder};
+    let mut encoder = encoder_builder()
+        .lossless(true)
+        .use_container(true)
+        .build()
+        .unwrap();
+    let m = metadata();
+    let mut tiff = vec![0; 4];
+    tiff.extend(m.exif.as_ref().unwrap());
+    encoder.add_metadata(&Metadata::Exif(&tiff), true);
+    encoder.add_metadata(&Metadata::Xmp(m.xmp.as_ref().unwrap()), true);
+    let b = encoder.encode(&[11u8, 21, 31], 1, 1).unwrap();
+    assert!(b.windows(4).any(|t| t == b"brob"));
+    let d = tempdir().unwrap();
+    let p = d.path().join("external.jxl");
+    fs::write(&p, b).unwrap();
+    let (img, read, kind) = decode_image(&p).unwrap();
+    assert_eq!(kind, ImageEncodingKind::JxlLossless);
+    assert_eq!(img.rgba, [11, 21, 31, 255]);
+    assert_eq!(read.exif, m.exif);
+    assert_eq!(read.xmp, m.xmp);
+}
+
+#[test]
+fn retain_source_if_output_disappears_before_cleanup() {
+    let d = tempdir().unwrap();
+    let p = fixture(d.path());
+    let before = fs::read(&p).unwrap();
+    let out = p.with_extension("webp");
+    let mut o = options(OutputFormat::WebP);
+    o.write_jsonl = false;
+    let s = run_compress(
+        std::slice::from_ref(&p),
+        &o,
+        Some(Arc::new(move |_| {
+            fs::remove_file(&out).unwrap();
+        })),
+        None,
+    )
+    .unwrap();
+    assert_eq!(s.errors.len(), 1);
+    assert_eq!(fs::read(&p).unwrap(), before);
+    assert!(!d.path().join("metadata.jsonl").exists());
+}

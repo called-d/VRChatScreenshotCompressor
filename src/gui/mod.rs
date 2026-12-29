@@ -3,6 +3,7 @@
 mod drop_target;
 mod layout;
 mod settings;
+mod theme;
 mod win;
 mod worker;
 
@@ -19,21 +20,23 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use theme::{ControlKind, WindowTheme};
 use win::*;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, DT_CENTER, DT_LEFT, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
-    SetBkMode, TRANSPARENT, UpdateWindow,
+    BeginPaint, DT_CENTER, DT_LEFT, EndPaint, FillRect, HDC, InvalidateRect, PAINTSTRUCT,
+    ScreenToClient, UpdateWindow,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Ole::{
     OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
 };
 use windows_sys::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX,
-    InitCommonControlsEx, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, TOOLTIPS_CLASSW,
-    TTDT_AUTOPOP, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH,
-    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_BUTTONW, WC_COMBOBOXW,
+    BST_CHECKED, CDDS_PREPAINT, CDIS_DISABLED, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT,
+    ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
+    TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETDELAYTIME,
+    TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_BUTTONW, WC_COMBOBOXW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -80,40 +83,6 @@ const RESTORE_CONTROLS: [i32; 2] = [ID_ORIGINAL, ID_METADATA];
 const COMPRESS_ALL_HELP: &str =
     "VRChat のスクリーンショットフォルダの未圧縮の png ファイルを全て可逆圧縮します";
 const READY_STATUS: &str = "ファイルやフォルダをドロップしてください";
-
-const WHITE: u32 = rgb(0xFFFFFF);
-const TEXT: u32 = rgb(0x1F2933);
-const SUBTEXT: u32 = rgb(0x5B6770);
-const DISABLED_TEXT: u32 = rgb(0xA0A8B0);
-const LINE: u32 = rgb(0xD5DCE3);
-const ACCENT: u32 = rgb(0x3A7BD5);
-const ACCENT_LIGHT: u32 = rgb(0xE6F0FA);
-
-struct ZoneStyle {
-    background: u32,
-    border: u32,
-    hot_background: u32,
-    hot_border: u32,
-}
-
-const LOSSLESS_STYLE: ZoneStyle = ZoneStyle {
-    background: rgb(0xF3F6FA),
-    border: rgb(0x6B8CAE),
-    hot_background: ACCENT_LIGHT,
-    hot_border: ACCENT,
-};
-const LOSSY_STYLE: ZoneStyle = ZoneStyle {
-    background: rgb(0xFDF3F3),
-    border: rgb(0xD48A8A),
-    hot_background: rgb(0xFBE4E4),
-    hot_border: rgb(0xC94A4A),
-};
-const RESTORE_STYLE: ZoneStyle = ZoneStyle {
-    background: rgb(0xF4F8F5),
-    border: rgb(0x6E9E7E),
-    hot_background: rgb(0xE2F1E7),
-    hot_border: rgb(0x3B8A57),
-};
 
 struct DropRequest {
     zone: DropZone,
@@ -163,7 +132,7 @@ struct App {
     hwnd: Cell<HWND>,
     dpi: Cell<i32>,
     fonts: RefCell<Fonts>,
-    background: GdiObject,
+    theme: WindowTheme,
     config: RefCell<AppConfig>,
     /// 真の間は、ユーザーが設定を変更するまで設定ファイルに書き込まない。
     protect_config_file: Cell<bool>,
@@ -196,6 +165,7 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) {
             dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES,
         };
         InitCommonControlsEx(&controls);
+        theme::init_process_dark_mode();
 
         let (config, config_status) = config::load_config_with_status();
         let status = if config_status == ConfigStatus::Unreadable {
@@ -207,7 +177,7 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) {
             hwnd: Cell::new(std::ptr::null_mut()),
             dpi: Cell::new(96),
             fonts: RefCell::new(Fonts::new(96)),
-            background: GdiObject::brush(WHITE),
+            theme: WindowTheme::new(),
             position: Cell::new(config.window_position),
             protect_config_file: Cell::new(config_status.would_lose_content()),
             custom_quality: Cell::new(CustomQuality::from_config(&config)),
@@ -382,7 +352,16 @@ unsafe extern "system" fn window_proc(
                 app.arrange();
                 0
             }
-            WM_ERASEBKGND => 1,
+            WM_ERASEBKGND => {
+                let mut client = RECT::default();
+                GetClientRect(hwnd, &mut client);
+                FillRect(
+                    wparam as HDC,
+                    &client,
+                    app.theme.current().window_brush.raw(),
+                );
+                1
+            }
             WM_PAINT => {
                 let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
                 let dc = BeginPaint(hwnd, &mut ps);
@@ -390,13 +369,31 @@ unsafe extern "system" fn window_proc(
                 EndPaint(hwnd, &ps);
                 0
             }
+            // BS_OWNERDRAW では選択状態やグループ内の移動を Windows が管理できない。
+            WM_NOTIFY if matches!(wparam as i32, ID_WEBP | ID_JXL) && lparam != 0 => {
+                let header = &*(lparam as *const NMHDR);
+                if header.code == NM_CUSTOMDRAW && header.hwndFrom == child(hwnd, wparam as i32) {
+                    let draw = &*(lparam as *const NMCUSTOMDRAW);
+                    if draw.dwDrawStage == CDDS_PREPAINT {
+                        app.draw_radio(wparam as i32, draw);
+                        return CDRF_SKIPDEFAULT as LRESULT;
+                    }
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
             WM_DRAWITEM => {
                 app.draw_button(&*(lparam as *const DRAWITEMSTRUCT));
                 1
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-                SetBkMode(wparam as HDC, TRANSPARENT as i32);
-                app.background.raw() as LRESULT
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => app.theme.current().window_colors(wparam as HDC),
+            WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT if app.theme.current().mode.is_dark() => {
+                app.theme.current().surface_colors(wparam as HDC)
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                if app.theme.refresh() {
+                    app.apply_theme();
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
             }
             WM_COMMAND => {
                 app.on_command((wparam & 0xffff) as i32, (wparam >> 16) as u32);
@@ -525,6 +522,7 @@ impl App {
         self.refresh_quality();
         self.create_tooltip(info);
         self.apply_fonts();
+        self.apply_theme();
         self.select_tab(Tab::Compress);
 
         let target = DropTargetRef::new(Box::new(WindowDropHandler(hwnd)));
@@ -596,6 +594,17 @@ impl App {
             self.scaled(300) as LPARAM,
         );
         drop(old);
+    }
+
+    fn apply_theme(&self) {
+        let hwnd = self.hwnd.get();
+        let mode = self.theme.current().mode;
+        theme::apply_window_dark_mode(hwnd, mode);
+        for id in [ID_QUALITY, ID_ORIGINAL, ID_METADATA] {
+            theme::apply_control_theme(child(hwnd, id), ControlKind::Field, mode);
+        }
+        theme::apply_tooltip_theme(self.tooltip.get(), mode);
+        theme::redraw_all(hwnd);
     }
 
     fn arrange(&self) {
@@ -1204,10 +1213,12 @@ impl App {
         unsafe { GetClientRect(self.hwnd.get(), &mut client) };
         let l = self.layout();
         let fonts = self.fonts.borrow();
+        let palette = self.theme.current().palette;
         paint_buffered(dc, &client, |canvas| {
-            canvas.fill(&client, WHITE);
-            canvas.fill(&l.header_line, LINE);
-            let label = |text: &str, rc: &RECT| canvas.text(text, &fonts.normal, TEXT, rc, DT_LEFT);
+            canvas.fill(&client, palette.window_bg);
+            canvas.fill(&l.header_line, palette.line);
+            let label =
+                |text: &str, rc: &RECT| canvas.text(text, &fonts.normal, palette.text, rc, DT_LEFT);
             match self.tab.get() {
                 Tab::Compress => {
                     label("出力形式:", &l.format_label);
@@ -1252,9 +1263,10 @@ impl App {
         rc: &RECT,
         text_bottom: i32,
     ) {
+        let palette = self.theme.current().palette;
         let (style, title, lines) = match zone {
             DropZone::Lossless => (
-                &LOSSLESS_STYLE,
+                &palette.lossless,
                 "可逆圧縮",
                 [
                     "（画質劣化なし・標準）",
@@ -1262,12 +1274,12 @@ impl App {
                 ],
             ),
             DropZone::Lossy => (
-                &LOSSY_STYLE,
+                &palette.lossy,
                 "非可逆圧縮",
                 ["（容量優先・不可逆）", "選んだ画像をここにドロップ"],
             ),
             DropZone::Restore => (
-                &RESTORE_STYLE,
+                &palette.restore,
                 "PNG に戻す",
                 [
                     ".webp / .jxl ファイルやフォルダをここにドロップ",
@@ -1283,9 +1295,9 @@ impl App {
         let hot = dragged.is_some() && self.accepts_drop();
 
         let (background, border, width) = if hot {
-            (style.hot_background, style.hot_border, self.scaled(3))
+            (style.hot_bg, style.hot_border, self.scaled(3))
         } else {
-            (style.background, style.border, self.scaled(1).max(1))
+            (style.bg, style.border, self.scaled(1).max(1))
         };
         canvas.round_rect(rc, background, border, width, self.scaled(8));
 
@@ -1300,7 +1312,7 @@ impl App {
                 top + offset + height,
             )
         };
-        let title_color = if hot { style.hot_border } else { TEXT };
+        let title_color = if hot { style.hot_border } else { palette.text };
         canvas.text(
             title,
             &fonts.title,
@@ -1315,7 +1327,10 @@ impl App {
                     style.hot_border,
                 )
             } else {
-                ("処理中のため、いまはドロップできません".to_owned(), SUBTEXT)
+                (
+                    "処理中のため、いまはドロップできません".to_owned(),
+                    palette.subtext,
+                )
             };
             canvas.text(
                 &text,
@@ -1329,7 +1344,7 @@ impl App {
                 canvas.text(
                     line,
                     &fonts.normal,
-                    SUBTEXT,
+                    palette.subtext,
                     &row(title_height + line_height * index as i32, line_height),
                     DT_CENTER,
                 );
@@ -1338,29 +1353,30 @@ impl App {
     }
 
     fn paint_footer(&self, canvas: &Canvas, fonts: &Fonts, l: &Layout) {
+        let palette = self.theme.current().palette;
         let line = rect(
             l.footer.left,
             l.footer.top,
             l.footer.right,
             l.footer.top + self.scaled(1).max(1),
         );
-        canvas.fill(&line, LINE);
+        canvas.fill(&line, palette.line);
 
         let progress = self.progress.borrow();
         let bar = &l.progress_bar;
-        canvas.fill(bar, rgb(0xE3E8EE));
+        canvas.fill(bar, palette.progress_track);
         if progress.summary.total > 0 {
             let done = progress.completed.min(progress.summary.total) as i64;
             let width = i64::from(bar.right - bar.left) * done / progress.summary.total as i64;
             canvas.fill(
                 &rect(bar.left, bar.top, bar.left + width as i32, bar.bottom),
-                ACCENT,
+                palette.accent,
             );
         }
         canvas.text(
             &progress.text(),
             &fonts.normal,
-            TEXT,
+            palette.text,
             &l.progress_text,
             DT_LEFT,
         );
@@ -1369,32 +1385,81 @@ impl App {
         } else {
             &l.status
         };
-        canvas.text(&self.status.borrow(), &fonts.normal, TEXT, status, DT_LEFT);
+        canvas.text(
+            &self.status.borrow(),
+            &fonts.normal,
+            palette.text,
+            status,
+            DT_LEFT,
+        );
+    }
+
+    fn draw_radio(&self, id: i32, draw: &NMCUSTOMDRAW) {
+        let radio = draw.hdr.hwndFrom;
+        let state = send(radio, BM_GETSTATE, 0, 0) as u32;
+        let checked = state & BST_CHECKED != 0;
+        let pressed = state & BST_PUSHED != 0;
+        let focused = state & BST_FOCUS != 0
+            && send(radio, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS == 0;
+        let theme = self.theme.current();
+        let palette = theme.palette;
+        let color = if draw.uItemState & CDIS_DISABLED != 0 {
+            palette.disabled_text
+        } else {
+            palette.text
+        };
+        let text = if id == ID_WEBP { "WebP" } else { "JPEG XL" };
+        let rc = &draw.rc;
+        paint_buffered(draw.hdc, rc, |canvas| {
+            canvas.fill(rc, palette.window_bg);
+            let mark =
+                canvas.radio_mark(rc, checked, pressed, theme.mode.is_dark(), self.dpi.get());
+            let label = rect(mark + self.scaled(4), rc.top, rc.right, rc.bottom);
+            canvas.text(text, &self.fonts.borrow().normal, color, &label, DT_LEFT);
+            if focused {
+                let inset = self.scaled(3);
+                canvas.focus_rect(&rect(
+                    mark + self.scaled(2),
+                    rc.top + inset,
+                    rc.right - inset,
+                    rc.bottom - inset,
+                ));
+            }
+        });
     }
 
     fn draw_button(&self, item: &DRAWITEMSTRUCT) {
         let fonts = self.fonts.borrow();
+        let palette = self.theme.current().palette;
         let id = item.CtlID as i32;
         let rc = &item.rcItem;
         let pressed = item.itemState & ODS_SELECTED != 0;
         let disabled = item.itemState & ODS_DISABLED != 0;
         let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
         let radius = self.scaled(4);
-        let color = if disabled { DISABLED_TEXT } else { TEXT };
+        let color = if disabled {
+            palette.disabled_text
+        } else {
+            palette.text
+        };
         let framed = |canvas: &Canvas, active: bool| {
             let fill = if pressed {
-                rgb(0xD8E3EE)
+                palette.surface_pressed
             } else if active {
-                ACCENT_LIGHT
+                palette.accent_light
             } else {
-                WHITE
+                palette.surface_bg
             };
-            let border = if active { ACCENT } else { rgb(0xB4BEC8) };
+            let border = if active {
+                palette.accent
+            } else {
+                palette.control_border
+            };
             canvas.round_rect(rc, fill, border, self.scaled(1).max(1), radius);
         };
 
         paint_buffered(item.hDC, rc, |canvas| {
-            canvas.fill(rc, WHITE);
+            canvas.fill(rc, palette.window_bg);
             match id {
                 ID_TAB_COMPRESS | ID_TAB_RESTORE => {
                     let (tab, text) = if id == ID_TAB_COMPRESS {
@@ -1403,18 +1468,22 @@ impl App {
                         (Tab::Restore, "PNG に戻す")
                     };
                     if self.tab.get() == tab {
-                        canvas.text(text, &fonts.bold, ACCENT, rc, DT_CENTER);
+                        canvas.text(text, &fonts.bold, palette.accent, rc, DT_CENTER);
                         let underline =
                             rect(rc.left, rc.bottom - self.scaled(3), rc.right, rc.bottom);
-                        canvas.fill(&underline, ACCENT);
+                        canvas.fill(&underline, palette.accent);
                     } else {
-                        canvas.text(text, &fonts.bold, SUBTEXT, rc, DT_CENTER);
+                        canvas.text(text, &fonts.bold, palette.subtext, rc, DT_CENTER);
                     }
                 }
                 ID_TOPMOST => {
                     let active = self.config.borrow().always_on_top;
                     framed(canvas, active);
-                    let color = if active { ACCENT } else { SUBTEXT };
+                    let color = if active {
+                        palette.accent
+                    } else {
+                        palette.subtext
+                    };
                     let split = rc.left + self.scaled(32);
                     canvas.text(
                         "📌",
@@ -1432,7 +1501,11 @@ impl App {
                     );
                 }
                 ID_INFO => {
-                    let color = if pressed { TEXT } else { ACCENT };
+                    let color = if pressed {
+                        palette.text
+                    } else {
+                        palette.accent
+                    };
                     canvas.text("ⓘ", &fonts.symbol, color, rc, DT_CENTER);
                 }
                 ID_SETTINGS => {
@@ -1441,7 +1514,11 @@ impl App {
                 }
                 ID_COMPRESS_ALL => {
                     framed(canvas, !disabled);
-                    let color = if disabled { DISABLED_TEXT } else { ACCENT };
+                    let color = if disabled {
+                        palette.disabled_text
+                    } else {
+                        palette.accent
+                    };
                     canvas.text("全部圧縮する", &fonts.normal, color, rc, DT_CENTER);
                 }
                 _ => {

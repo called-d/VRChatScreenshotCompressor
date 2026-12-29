@@ -2,9 +2,14 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{
+    BP_RADIOBUTTON, CloseThemeData, DrawThemeBackground, GetThemePartSize, RBS_CHECKEDNORMAL,
+    RBS_CHECKEDPRESSED, RBS_UNCHECKEDNORMAL, RBS_UNCHECKEDPRESSED, TS_DRAW,
+};
+use windows_sys::Win32::UI::HiDpi::OpenThemeDataForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
@@ -333,6 +338,61 @@ impl Canvas {
                 align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
             SelectObject(self.dc, old);
+        }
+    }
+
+    /// システムのテーマのラジオボタンの丸を `rc` の左端に描画し、丸の右端の座標を返す。
+    pub fn radio_mark(&self, rc: &RECT, checked: bool, pressed: bool, dark: bool, dpi: i32) -> i32 {
+        let class = if dark {
+            w!("DarkMode_Explorer::Button")
+        } else {
+            w!("Button")
+        };
+        let state = match (checked, pressed) {
+            (false, false) => RBS_UNCHECKEDNORMAL,
+            (false, true) => RBS_UNCHECKEDPRESSED,
+            (true, false) => RBS_CHECKEDNORMAL,
+            (true, true) => RBS_CHECKEDPRESSED,
+        };
+        let side = scale(13, dpi);
+        let mut size = SIZE::default();
+        // SAFETY: fill と同じ。テーマのハンドルはこの中で閉じる。
+        unsafe {
+            let theme = OpenThemeDataForDpi(std::ptr::null_mut(), class, dpi as u32);
+            if theme == 0
+                || GetThemePartSize(
+                    theme,
+                    self.dc,
+                    BP_RADIOBUTTON,
+                    state,
+                    std::ptr::null(),
+                    TS_DRAW,
+                    &mut size,
+                ) < 0
+                || size.cx <= 0
+                || size.cy <= 0
+            {
+                size = SIZE { cx: side, cy: side };
+            }
+            let top = (rc.top + rc.bottom - size.cy) / 2;
+            let mut mark = rect(rc.left, top, rc.left + size.cx, top + size.cy);
+            let drawn = theme != 0
+                && DrawThemeBackground(
+                    theme,
+                    self.dc,
+                    BP_RADIOBUTTON,
+                    state,
+                    &mark,
+                    std::ptr::null(),
+                ) >= 0;
+            if theme != 0 {
+                CloseThemeData(theme);
+            }
+            if !drawn {
+                let checked = if checked { DFCS_CHECKED } else { 0 };
+                DrawFrameControl(self.dc, &mut mark, DFC_BUTTON, DFCS_BUTTONRADIO | checked);
+            }
+            mark.right
         }
     }
 

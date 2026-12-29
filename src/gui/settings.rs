@@ -1,5 +1,6 @@
 //! `[⚙]` から開くモーダルの設定ダイアログ。
 
+use super::theme::{self, ControlKind, ThemeMode, WindowTheme};
 use super::win::*;
 use crate::config;
 use crate::types::AppConfig;
@@ -8,7 +9,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::COLOR_BTNFACE;
+use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, FillRect, HDC};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{WC_BUTTONW, WC_EDITW, WC_STATICW};
@@ -58,6 +59,7 @@ struct Dialog {
     accepted: RefCell<Option<AppConfig>>,
     done: Cell<bool>,
     fonts: RefCell<Fonts>,
+    theme: WindowTheme,
 }
 
 /// OK で閉じられたときだけ、変更後の設定を返す。
@@ -72,6 +74,7 @@ pub fn show(parent: HWND, current: &AppConfig) -> Option<AppConfig> {
             accepted: RefCell::new(None),
             done: Cell::new(false),
             fonts: RefCell::new(Fonts::new(dpi)),
+            theme: WindowTheme::new(),
         });
 
         let bounds = window_rect(parent, dpi);
@@ -180,7 +183,33 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_CREATE => {
                 create_controls(hwnd, &dialog.initial);
+                apply_theme(hwnd, dialog.theme.current().mode);
                 0
+            }
+            // ライトモードでは、システムの既定色で描画させる。
+            WM_ERASEBKGND if dialog.theme.current().mode.is_dark() => {
+                let mut client = RECT::default();
+                GetClientRect(hwnd, &mut client);
+                let theme = dialog.theme.current();
+                FillRect(wparam as HDC, &client, theme.window_brush.raw());
+                1
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
+                if dialog.theme.current().mode.is_dark() =>
+            {
+                let theme = dialog.theme.current();
+                // 読み取り専用のエディットは WM_CTLCOLORSTATIC を送る。
+                if lparam as HWND == child(hwnd, ID_FOLDER) {
+                    theme.surface_colors(wparam as HDC)
+                } else {
+                    theme.window_colors(wparam as HDC)
+                }
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                if dialog.theme.refresh() {
+                    apply_theme(hwnd, dialog.theme.current().mode);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
             }
             WM_COMMAND => {
                 on_command(hwnd, dialog, (wparam & 0xffff) as i32);
@@ -248,6 +277,23 @@ fn create_controls(hwnd: HWND, initial: &AppConfig) {
     set_checked(hwnd, ID_JSONL, initial.write_metadata_jsonl);
     set_checked(hwnd, ID_TRASH, initial.compress_replace_original);
     set_checked(hwnd, ID_KEEP, !initial.compress_replace_original);
+}
+
+fn apply_theme(hwnd: HWND, mode: ThemeMode) {
+    theme::apply_window_dark_mode(hwnd, mode);
+    for (id, kind) in [
+        (ID_JSONL, ControlKind::Toggle),
+        (ID_FOLDER, ControlKind::Field),
+        (ID_BROWSE, ControlKind::PushButton),
+        (ID_AUTO, ControlKind::PushButton),
+        (ID_TRASH, ControlKind::Toggle),
+        (ID_KEEP, ControlKind::Toggle),
+        (IDOK, ControlKind::PushButton),
+        (IDCANCEL, ControlKind::PushButton),
+    ] {
+        theme::apply_control_theme(child(hwnd, id), kind, mode);
+    }
+    theme::redraw_all(hwnd);
 }
 
 fn arrange(hwnd: HWND, dialog: &Dialog) {

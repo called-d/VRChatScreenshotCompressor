@@ -1,6 +1,6 @@
 [package]
 name = "vrchat-screenshot-compressor"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Single-binary VRChat screenshot lossless/lossy compressor and PNG restorer with metadata preservation"
 

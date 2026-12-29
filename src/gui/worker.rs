@@ -8,72 +8,166 @@ use crate::types::{
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
-/// lparam は `post` で渡した `Box<WorkerMessage>`。
+/// `Mailbox` に通知があることだけを伝える。wparam と lparam は使わない。
 pub const WM_WORKER: u32 = WM_APP + 1;
 
 pub enum Request {
     Scan(PathBuf),
+    /// 復元の前に、入力に含まれる既存の PNG を数える。
+    CountPngs(Vec<PathBuf>, RestoreOptions),
     Compress(Vec<PathBuf>, CompressOptions),
     Restore(Vec<PathBuf>, RestoreOptions),
 }
 
-pub enum WorkerMessage {
-    Progress(FileProgressEvent),
+/// 1 つの処理につき 1 回だけ届く完了通知。
+pub enum Completion {
     Scanned(AppResult<ScanResult>),
-    Finished(AppResult<BatchSummary>),
+    PngsCounted {
+        inputs: Vec<PathBuf>,
+        options: RestoreOptions,
+        count: AppResult<usize>,
+    },
+    Finished {
+        restored: bool,
+        result: AppResult<BatchSummary>,
+    },
 }
 
-pub fn spawn(hwnd: HWND, request: Request, cancel: CancelFlag) -> std::io::Result<()> {
-    let window = hwnd as isize;
+/// ワーカースレッドから UI スレッドへの通知を保持する。処理ごとに新しく作る。
+///
+/// 進捗は集計済みの最新値だけを保持し、取り出されるまでは次のウィンドウメッセージを送らない。
+/// メッセージが届かなくても通知は残るため、UI 側はタイマーで `take` を呼べば取りこぼさない。
+pub struct Mailbox {
+    /// UI スレッドを起こす。成功したかどうかを返す。
+    wake: Box<dyn Fn() -> bool + Send + Sync>,
+    state: Mutex<MailboxState>,
+}
+
+#[derive(Default)]
+struct MailboxState {
+    progress: Progress,
+    progress_changed: bool,
+    completion: Option<Completion>,
+    wake_pending: bool,
+}
+
+impl Mailbox {
+    pub fn new(hwnd: HWND) -> Self {
+        let window = hwnd as isize;
+        Self::with_wake(move || {
+            // SAFETY: ポインタは渡さない。ウィンドウが破棄済みなら失敗するだけ。
+            unsafe { PostMessageW(window as HWND, WM_WORKER, 0, 0) != 0 }
+        })
+    }
+
+    fn with_wake(wake: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            wake: Box::new(wake),
+            state: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, MailboxState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn report(&self, event: &FileProgressEvent) {
+        let mut state = self.lock();
+        state.progress.apply(event);
+        state.progress_changed = true;
+        self.notify(&mut state);
+    }
+
+    fn complete(&self, completion: Completion) {
+        let mut state = self.lock();
+        state.completion = Some(completion);
+        self.notify(&mut state);
+    }
+
+    fn notify(&self, state: &mut MailboxState) {
+        if !state.wake_pending {
+            state.wake_pending = (self.wake)();
+        }
+    }
+
+    /// 前回から変化した進捗と、完了通知を取り出す。
+    /// `with_completion` が偽なら、完了通知は次に取り出すまで残しておく。
+    pub fn take(&self, with_completion: bool) -> (Option<Progress>, Option<Completion>) {
+        let mut state = self.lock();
+        state.wake_pending = false;
+        let changed = std::mem::take(&mut state.progress_changed);
+        let progress = changed.then(|| state.progress.clone());
+        let completion = with_completion.then(|| state.completion.take()).flatten();
+        (progress, completion)
+    }
+}
+
+pub fn spawn(mailbox: Arc<Mailbox>, request: Request, cancel: CancelFlag) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("pipeline".into())
         .spawn(move || {
-            let progress: ProgressCallback = Arc::new(move |event| {
-                post(window, WM_WORKER, WorkerMessage::Progress(event));
-            });
-            let message = match request {
-                Request::Scan(root) => {
-                    WorkerMessage::Scanned(guarded(|| pipeline::scan_uncompressed_pngs(&root)))
-                }
-                Request::Compress(inputs, options) => WorkerMessage::Finished(guarded(|| {
-                    pipeline::run_compress(&inputs, &options, Some(progress), Some(cancel))
-                })),
-                Request::Restore(inputs, options) => WorkerMessage::Finished(guarded(|| {
-                    pipeline::run_restore(&inputs, &options, Some(progress), Some(cancel))
-                })),
-            };
-            post(window, WM_WORKER, message);
+            let completion = run(request, &mailbox, cancel);
+            mailbox.complete(completion);
         })
         .map(|_| ())
 }
 
-/// パニック時も完了通知を必ず送り、UI が処理中のまま戻らなくなるのを防ぐ。
+fn run(request: Request, mailbox: &Arc<Mailbox>, cancel: CancelFlag) -> Completion {
+    let progress: ProgressCallback = {
+        let mailbox = Arc::clone(mailbox);
+        Arc::new(move |event| mailbox.report(&event))
+    };
+    match request {
+        Request::Scan(root) => Completion::Scanned(guarded(|| {
+            pipeline::scan_uncompressed_pngs_cancellable(&root, Some(cancel))
+        })),
+        Request::CountPngs(inputs, options) => {
+            let count = guarded(|| count_pngs(&inputs, &cancel));
+            Completion::PngsCounted {
+                inputs,
+                options,
+                count,
+            }
+        }
+        Request::Compress(inputs, options) => Completion::Finished {
+            restored: false,
+            result: guarded(|| {
+                pipeline::run_compress(&inputs, &options, Some(progress), Some(cancel))
+            }),
+        },
+        Request::Restore(inputs, options) => Completion::Finished {
+            restored: true,
+            result: guarded(|| {
+                pipeline::run_restore(&inputs, &options, Some(progress), Some(cancel))
+            }),
+        },
+    }
+}
+
+fn count_pngs(inputs: &[PathBuf], cancel: &CancelFlag) -> AppResult<usize> {
+    let mut count = 0;
+    for input in inputs {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::Cancelled);
+        }
+        let scan = pipeline::scan_uncompressed_pngs_cancellable(input, Some(Arc::clone(cancel)))?;
+        count += scan.files.len();
+    }
+    Ok(count)
+}
+
+/// パニック時も完了通知を必ず残し、UI が処理中のまま戻らなくなるのを防ぐ。
 fn guarded<T>(run: impl FnOnce() -> AppResult<T>) -> AppResult<T> {
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
         Err(AppError::Io(std::io::Error::other(
             "処理中に内部エラーが発生しました",
         )))
     })
-}
-
-/// 値の所有権をメッセージとして渡す。受信側は `take` で受け取る。
-pub fn post<T>(window: isize, message: u32, value: T) {
-    let raw = Box::into_raw(Box::new(value));
-    // SAFETY: 送信に失敗した場合は受信側に届かないので、ここで所有権を取り戻して解放する。
-    unsafe {
-        if PostMessageW(window as HWND, message, 0, raw as LPARAM) == 0 {
-            drop(Box::from_raw(raw));
-        }
-    }
-}
-
-/// SAFETY: lparam は同じ型 T で `post` されたもので、1 回だけ呼び出すこと。
-pub unsafe fn take<T>(lparam: LPARAM) -> T {
-    unsafe { *Box::from_raw(lparam as *mut T) }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -124,12 +218,13 @@ impl Progress {
     }
 }
 
-pub fn finished_status(summary: &BatchSummary, cancelled: bool) -> String {
+/// `restored` が真なら、ごみ箱から復元した枚数を 0 枚でも表示する。
+pub fn finished_status(summary: &BatchSummary, restored: bool, cancelled: bool) -> String {
     if summary.total == 0 && !cancelled {
         return "対象の画像はありませんでした".into();
     }
     let mut text = format!("完了: {}枚", format_count(summary.converted));
-    if summary.rescued_from_recycle > 0 {
+    if restored {
         text += &format!(
             "（うちごみ箱から無劣化復元: {}枚）",
             format_count(summary.rescued_from_recycle)
@@ -175,6 +270,7 @@ pub fn failure_text(error: &AppError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn status_after_compression() {
@@ -184,23 +280,23 @@ mod tests {
             ..BatchSummary::default()
         };
         assert_eq!(
-            finished_status(&summary, false),
+            finished_status(&summary, false, false),
             "完了: 24枚 / スキップ: 0枚"
         );
         summary.failed = 2;
         assert_eq!(
-            finished_status(&summary, false),
+            finished_status(&summary, false, false),
             "完了: 24枚 / スキップ: 0枚 / 失敗: 2枚"
         );
         assert_eq!(
-            finished_status(&BatchSummary::default(), false),
+            finished_status(&BatchSummary::default(), false, false),
             "対象の画像はありませんでした"
         );
     }
 
     #[test]
     fn status_after_restore_reports_rescued_files() {
-        let summary = BatchSummary {
+        let mut summary = BatchSummary {
             total: 5,
             converted: 4,
             rescued_from_recycle: 3,
@@ -208,17 +304,27 @@ mod tests {
             ..BatchSummary::default()
         };
         assert_eq!(
-            finished_status(&summary, false),
+            finished_status(&summary, true, false),
             "完了: 4枚（うちごみ箱から無劣化復元: 3枚） / スキップ: 1枚"
         );
-        assert!(finished_status(&summary, true).starts_with("中止しました"));
+        assert!(finished_status(&summary, true, true).starts_with("中止しました"));
+
+        summary.rescued_from_recycle = 0;
+        assert_eq!(
+            finished_status(&summary, true, false),
+            "完了: 4枚（うちごみ箱から無劣化復元: 0枚） / スキップ: 1枚"
+        );
     }
 
-    #[test]
-    fn progress_does_not_go_backwards() {
-        let event = |completed, input, output| FileProgressEvent {
+    fn converted_event(
+        completed: usize,
+        total: usize,
+        input: u64,
+        output: u64,
+    ) -> FileProgressEvent {
+        FileProgressEvent {
             completed,
-            total: 24,
+            total,
             current_path: PathBuf::from("a.png"),
             outcome: FileOutcome::Converted {
                 input_bytes: 1,
@@ -227,7 +333,86 @@ mod tests {
             },
             total_input_bytes: input,
             total_output_bytes: output,
+        }
+    }
+
+    fn finished() -> Completion {
+        Completion::Finished {
+            restored: false,
+            result: Ok(BatchSummary::default()),
+        }
+    }
+
+    #[test]
+    fn mailbox_wakes_once_until_the_notifications_are_taken() {
+        const COUNT: usize = 20_000;
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let mailbox = {
+            let wakes = Arc::clone(&wakes);
+            Mailbox::with_wake(move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+                true
+            })
         };
+        for i in 1..=COUNT {
+            mailbox.report(&converted_event(i, COUNT, 0, 0));
+        }
+        mailbox.complete(finished());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        let (progress, completion) = mailbox.take(true);
+        let progress = progress.unwrap();
+        assert_eq!(
+            (progress.completed, progress.summary.converted),
+            (COUNT, COUNT)
+        );
+        assert!(matches!(completion, Some(Completion::Finished { .. })));
+        assert!(matches!(mailbox.take(true), (None, None)));
+
+        mailbox.report(&converted_event(1, COUNT, 0, 0));
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn completion_survives_failed_wakes_and_can_be_deferred() {
+        let mailbox = Arc::new(Mailbox::with_wake(|| false));
+        let worker = Arc::clone(&mailbox);
+        std::thread::spawn(move || {
+            worker.report(&converted_event(1, 1, 0, 0));
+            worker.complete(finished());
+        })
+        .join()
+        .unwrap();
+
+        assert!(matches!(mailbox.take(false), (Some(_), None)));
+        assert!(matches!(mailbox.take(false), (None, None)));
+        assert!(matches!(mailbox.take(true), (None, Some(_))));
+    }
+
+    #[test]
+    fn counting_pngs_covers_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for name in ["a.png", "b.webp", "sub/c.PNG"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let cancel = CancelFlag::default();
+        let count = |inputs: &[PathBuf]| count_pngs(inputs, &cancel);
+        assert_eq!(count(&[dir.path().join("b.webp")]).unwrap(), 0);
+        assert_eq!(count(&[dir.path().join("a.png"), sub]).unwrap(), 2);
+        assert_eq!(count(&[dir.path().to_path_buf()]).unwrap(), 2);
+
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            count(&[dir.path().to_path_buf()]),
+            Err(AppError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn progress_does_not_go_backwards() {
+        let event = |completed, input, output| converted_event(completed, 24, input, output);
         let mut progress = Progress::default();
         assert_eq!(progress.text(), "");
         progress.apply(&event(18, 103_179_878, 14_889_779));

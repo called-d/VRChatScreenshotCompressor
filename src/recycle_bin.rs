@@ -1,7 +1,7 @@
-use crate::{formats, metadata::sha256, types::*};
+use crate::{formats, metadata::sha256, pipeline::check_cancel, types::*};
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsString, c_void},
     fs, io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -11,19 +11,34 @@ use std::{
     ptr::null_mut,
 };
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, LocalFree, MAX_PATH},
     Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
-    Storage::FileSystem::GetDriveTypeW,
+    Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW},
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
     UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-        SHFileOperationW,
+        FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation, SHCreateItemFromParsingName,
+        SHQUERYRBINFO, SHQueryRecycleBinW,
     },
 };
+use windows_sys::core::{GUID, HRESULT, IUnknown_Vtbl};
 
-// The Authorization submodule is not enabled in windows-sys.
+// The Authorization and Registry submodules are not enabled in windows-sys.
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    fn RegGetValueW(
+        key: *mut c_void,
+        subkey: *const u16,
+        value: *const u16,
+        flags: u32,
+        ty: *mut u32,
+        data: *mut c_void,
+        len: *mut u32,
+    ) -> u32;
     fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, out: *mut *mut u16) -> i32;
 }
 
@@ -81,52 +96,248 @@ fn shell_path(p: &Path) -> AppResult<PathBuf> {
     Ok(PathBuf::from(plain))
 }
 
-pub fn move_to_recycle_bin(paths: &[PathBuf]) -> AppResult<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let mut names = Vec::new();
-    for p in paths {
-        let path = shell_path(p)?;
-        // FOF_ALLOWUNDO may silently become permanent deletion on network drives.
-        const DRIVE_FIXED: u32 = 3;
-        let root: Vec<_> = path
-            .ancestors()
-            .last()
-            .unwrap()
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let wide: Vec<_> = path.as_os_str().encode_wide().collect();
-        if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED
-            || wide.iter().any(|c| matches!(*c, 0 | 42 | 63))
-            || wide.len() >= 260
-            || !fs::symlink_metadata(&path)?.is_file()
-        {
-            return Err(AppError::RecycleBin(format!(
-                "Unsafe Shell path: {}",
-                path.display()
-            )));
-        }
-        names.extend(wide);
-        names.push(0);
-    }
-    names.push(0);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: names.as_ptr(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
-        ..Default::default()
-    };
-    let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 || op.fAnyOperationsAborted != 0 {
-        return Err(AppError::RecycleBin(format!(
-            "SHFileOperationW: {code}, aborted={}",
-            op.fAnyOperationsAborted
-        )));
+fn checked(hr: HRESULT, operation: &str) -> AppResult<()> {
+    if hr < 0 {
+        return Err(AppError::RecycleBin(format!("{operation}: {hr:#010x}")));
     }
     Ok(())
+}
+
+fn user_setting(key: &str, name: &str) -> AppResult<Option<u32>> {
+    const HKCU: *mut c_void = -2147483647isize as _;
+    const RRF_RT_REG_DWORD: u32 = 16;
+    let key: Vec<_> = key.encode_utf16().chain(Some(0)).collect();
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+    let mut data = 0u32;
+    let mut len = size_of::<u32>() as u32;
+    match unsafe {
+        RegGetValueW(
+            HKCU,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut data).cast(),
+            &mut len,
+        )
+    } {
+        0 => Ok(Some(data)),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
+        code => Err(io::Error::from_raw_os_error(code as i32).into()),
+    }
+}
+
+fn volume_quota(root: &[u16]) -> AppResult<Option<u64>> {
+    let mut guid = [0u16; 50];
+    if unsafe {
+        GetVolumeNameForVolumeMountPointW(root.as_ptr(), guid.as_mut_ptr(), guid.len() as u32)
+    } == 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let volume = String::from_utf16_lossy(&guid);
+    let guid = volume
+        .trim_end_matches('\0')
+        .trim_end_matches('\\')
+        .strip_prefix(r"\\?\Volume")
+        .ok_or_else(|| AppError::RecycleBin("Unknown volume".into()))?;
+    let key =
+        format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid}");
+    if user_setting(&key, "NukeOnDelete")?.unwrap_or(0) != 0 {
+        return Err(AppError::RecycleBin("NukeOnDelete is enabled".into()));
+    }
+    let mut info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    checked(
+        unsafe { SHQueryRecycleBinW(root.as_ptr(), &mut info) },
+        "SHQueryRecycleBinW",
+    )?;
+    let used = u64::try_from(info.i64Size)
+        .map_err(|_| AppError::RecycleBin("Invalid Recycle Bin usage".into()))?;
+    Ok(user_setting(&key, "MaxCapacity")?
+        .map(|mb| (u64::from(mb) * 1024 * 1024).saturating_sub(used)))
+}
+
+fn checked_path(
+    path: &Path,
+    quotas: &mut HashMap<Vec<u16>, Option<u64>>,
+    queue: impl FnOnce(&[u16]) -> AppResult<()>,
+) -> AppResult<()> {
+    const DRIVE_FIXED: u32 = 3;
+    let path = shell_path(path)?;
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= MAX_PATH as usize
+        || wide.iter().any(|c| matches!(*c, 0 | 42 | 63))
+        || !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err(AppError::RecycleBin(
+            "Unsafe Shell path or MAX_PATH exceeded".into(),
+        ));
+    }
+    wide.push(0);
+    let meta = fs::symlink_metadata(&path)?;
+    let mut root = [0; MAX_PATH as usize + 1];
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if !meta.is_file() || unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_FIXED {
+        return Err(AppError::RecycleBin(
+            "Expected a file on a fixed drive".into(),
+        ));
+    }
+    let root = &root[..=root.iter().position(|&u| u == 0).unwrap()];
+    let remaining = match quotas.entry(root.to_vec()) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => e.insert(volume_quota(root)?),
+    };
+    if let Some(bytes) = remaining {
+        let left = bytes
+            .checked_sub(meta.len())
+            .filter(|&left| left > 0)
+            .ok_or_else(|| AppError::RecycleBin("Recycle Bin capacity exceeded".into()))?;
+        queue(&wide)?;
+        *bytes = left;
+        Ok(())
+    } else {
+        queue(&wide)
+    }
+}
+
+// windows-sys provides the Shell entry points but no IFileOperation bindings.
+// Unused slots follow the SDK's ShObjIdl_core.h vtable order.
+type Interface = *mut c_void;
+#[repr(C)]
+struct FileOperationVtbl {
+    base: IUnknown_Vtbl,
+    advise_unadvise: [usize; 2],
+    set_flags: unsafe extern "system" fn(Interface, u32) -> HRESULT,
+    set_progress_message_through_copy_items: [usize; 12],
+    delete_item: unsafe extern "system" fn(Interface, Interface, Interface) -> HRESULT,
+    delete_items_new_item: [usize; 2],
+    perform: unsafe extern "system" fn(Interface) -> HRESULT,
+    aborted: unsafe extern "system" fn(Interface, *mut i32) -> HRESULT,
+}
+
+struct ComPtr(Interface);
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        unsafe {
+            ((**self.0.cast::<*const IUnknown_Vtbl>()).Release)(self.0);
+        }
+    }
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn queue_delete(op: &ComPtr, v: &FileOperationVtbl, wide: &[u16]) -> AppResult<()> {
+    const IID_SHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+    let mut item = null_mut();
+    unsafe {
+        checked(
+            SHCreateItemFromParsingName(wide.as_ptr(), null_mut(), &IID_SHELL_ITEM, &mut item),
+            "SHCreateItemFromParsingName",
+        )?;
+        let item = ComPtr(item);
+        checked(
+            (v.delete_item)(op.0, item.0, null_mut()),
+            "IFileOperation::DeleteItem",
+        )
+    }
+}
+
+fn perform(paths: &[PathBuf], results: &mut [AppResult<()>]) -> AppResult<()> {
+    const IID_FILE_OPERATION: GUID = GUID::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
+    checked(
+        unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) },
+        "CoInitializeEx",
+    )?;
+    let _apartment = Apartment;
+    let mut raw = null_mut();
+    checked(
+        unsafe {
+            CoCreateInstance(
+                &FileOperation,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_FILE_OPERATION,
+                &mut raw,
+            )
+        },
+        "CoCreateInstance",
+    )?;
+    let op = ComPtr(raw);
+    let v = unsafe { &**op.0.cast::<*const FileOperationVtbl>() };
+    // ALLOWUNDO is best-effort and can silently fall back to a permanent delete.
+    let flags = FOFX_RECYCLEONDELETE
+        | FOF_WANTNUKEWARNING
+        | FOF_NO_CONNECTED_ELEMENTS
+        | FOF_SILENT
+        | FOF_NOERRORUI
+        | FOF_NOCONFIRMATION;
+    checked(
+        unsafe { (v.set_flags)(op.0, flags) },
+        "IFileOperation::SetOperationFlags",
+    )?;
+    let mut quotas = HashMap::new();
+    for (path, result) in paths.iter().zip(results.iter_mut()) {
+        *result = checked_path(path, &mut quotas, |wide| queue_delete(&op, v, wide));
+    }
+    if results.iter().all(Result::is_err) {
+        return Ok(());
+    }
+    let status = unsafe { (v.perform)(op.0) };
+    let mut aborted = 0;
+    let queried = unsafe { (v.aborted)(op.0, &mut aborted) };
+    checked(status, "IFileOperation::PerformOperations")?;
+    checked(queried, "IFileOperation::GetAnyOperationsAborted")?;
+    if aborted != 0 {
+        return Err(AppError::RecycleBin("IFileOperation aborted".into()));
+    }
+    Ok(())
+}
+
+fn reconcile(paths: &[PathBuf], results: &mut [AppResult<()>], status: AppResult<()>) {
+    for (path, result) in paths.iter().zip(results) {
+        if result.is_ok() {
+            *result = match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+                Ok(_) => Err(AppError::RecycleBin(match &status {
+                    Err(e) => format!("{e}; file remains"),
+                    Ok(()) => "File remains after IFileOperation".into(),
+                })),
+            };
+        }
+    }
+}
+
+pub(crate) fn recycle_each(paths: &[PathBuf]) -> Vec<AppResult<()>> {
+    let mut results: Vec<_> = paths.iter().map(|_| Ok(())).collect();
+    if !paths.is_empty() {
+        let status = perform(paths, &mut results);
+        reconcile(paths, &mut results, status);
+    }
+    results
+}
+
+pub fn move_to_recycle_bin(paths: &[PathBuf]) -> AppResult<()> {
+    let errors: Vec<_> = paths
+        .iter()
+        .zip(recycle_each(paths))
+        .filter_map(|(p, r)| r.err().map(|e| format!("{}: {e}", p.display())))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::RecycleBin(errors.join("\n")))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -204,6 +415,26 @@ pub fn thumbnails_similar(a: &Thumbnail, b: &Thumbnail) -> bool {
     error <= 8 * 8 * 256 * 4
 }
 
+/// Checks decoded pixels independently of the candidate's original-file hash.
+pub fn matches_recycle_pixels(
+    current: &DecodedImage,
+    kind: ImageEncodingKind,
+    candidate: &DecodedImage,
+) -> bool {
+    if (candidate.width, candidate.height) != (current.width, current.height) {
+        return false;
+    }
+    // The original hash can survive edits to the current image.
+    if kind.is_lossy() {
+        thumbnails_similar(
+            &compute_thumbnail_16x16(current),
+            &compute_thumbnail_16x16(candidate),
+        )
+    } else {
+        candidate.rgba == current.rgba
+    }
+}
+
 #[derive(Clone)]
 struct Candidate {
     entry: RecycleBinEntry,
@@ -222,23 +453,27 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub(crate) fn scan(target: &Path) -> AppResult<Self> {
+    pub(crate) fn scan(target: &Path, cancel: Option<&CancelFlag>) -> AppResult<Self> {
+        check_cancel(cancel)?;
         let absolute = shell_path(target)?;
         let drive = absolute
             .ancestors()
             .last()
             .ok_or_else(|| AppError::RecycleBin("No volume".into()))?;
         let dir = drive.join("$Recycle.Bin").join(sid()?);
-        Self::scan_dir(&dir)
+        Self::scan_dir(&dir, cancel)
     }
 
-    fn scan_dir(dir: &Path) -> AppResult<Self> {
+    pub(crate) fn scan_dir(dir: &Path, cancel: Option<&CancelFlag>) -> AppResult<Self> {
+        check_cancel(cancel)?;
         let mut catalog = Self::default();
         let files = match fs::read_dir(dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(catalog),
             v => v?,
         };
-        for file in files.flatten() {
+        for file in files {
+            check_cancel(cancel)?;
+            let Ok(file) = file else { continue };
             let Some(name) = file.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
@@ -289,6 +524,7 @@ impl Catalog {
             catalog.entries.entry(k).or_default().push(candidate);
         }
         for v in catalog.entries.values_mut() {
+            check_cancel(cancel)?;
             v.sort_by_key(|c| (!c.png, std::cmp::Reverse(c.entry.deleted_filetime)));
         }
         Ok(catalog)
@@ -305,48 +541,54 @@ impl Catalog {
         &self,
         target: &Path,
         img: &DecodedImage,
+        current_kind: ImageEncodingKind,
         hash: Option<&str>,
+        cancel: Option<&CancelFlag>,
     ) -> AppResult<Option<Rescue>> {
-        let thumb = hash.is_none().then(|| compute_thumbnail_16x16(img));
+        check_cancel(cancel)?;
         for c in self.candidates(target)? {
+            check_cancel(cancel)?;
             let Ok(bytes) = fs::read(&c.data) else {
                 continue;
             };
-            if c.png && hash.is_some_and(|h| !h.eq_ignore_ascii_case(&sha256(&bytes))) {
-                continue;
-            }
-            let Ok((decoded, m, kind)) = formats::decode_bytes(&c.entry.original_path, &bytes)
-            else {
+            let Ok(header) = formats::header(&c.entry.original_path, &bytes) else {
                 continue;
             };
-            if (decoded.width, decoded.height) != (img.width, img.height) || kind.is_lossy() {
+            if (header.width, header.height) != (img.width, img.height) || header.kind.is_lossy() {
                 continue;
             }
-            if let Some(h) = hash {
-                if !c.png
-                    && !m
-                        .orig_sha256
-                        .as_ref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(h))
-                {
-                    continue;
-                }
-            } else if !thumbnails_similar(
-                thumb.as_ref().unwrap(),
-                &compute_thumbnail_16x16(&decoded),
-            ) {
+            let digest = sha256(&bytes);
+            let original_hash = if c.png {
+                Some(digest.as_str())
+            } else {
+                header.metadata.orig_sha256.as_deref()
+            };
+            if let Some(h) = hash
+                && !original_hash.is_some_and(|s| s.eq_ignore_ascii_case(h))
+            {
+                continue;
+            }
+            check_cancel(cancel)?;
+            let Ok(decoded) = formats::decode_pixels(&header, &bytes) else {
+                continue;
+            };
+            check_cancel(cancel)?;
+            let matches = matches_recycle_pixels(img, current_kind, &decoded);
+            check_cancel(cancel)?;
+            if !matches {
                 continue;
             }
             return Ok(Some(Rescue {
                 image: decoded,
-                metadata: m,
+                metadata: header.metadata,
                 candidate: MatchedPair {
                     entry: c.clone(),
-                    hash: sha256(&bytes),
+                    hash: digest,
                 },
                 original_png: c.png.then_some(bytes),
             }));
         }
+        check_cancel(cancel)?;
         Ok(None)
     }
 }
@@ -384,18 +626,18 @@ impl MatchedPair {
 }
 
 pub fn find_recycle_candidates(target_path: &Path) -> AppResult<Vec<PathBuf>> {
-    Ok(Catalog::scan(target_path)?
+    Ok(Catalog::scan(target_path, None)?
         .candidates(target_path)?
         .iter()
         .map(|c| c.data.clone())
         .collect())
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn add(dir: &Path, name: &str, prior: &Path, bytes: &[u8], filetime: u64) {
+    pub(crate) fn add(dir: &Path, name: &str, prior: &Path, bytes: &[u8], filetime: u64) {
         let path: Vec<_> = prior.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut info = 2u64.to_le_bytes().to_vec();
         info.extend((bytes.len() as u64).to_le_bytes());
@@ -406,6 +648,42 @@ mod tests {
         }
         fs::write(dir.join(format!("$I{name}")), info).unwrap();
         fs::write(dir.join(format!("$R{name}")), bytes).unwrap();
+    }
+
+    #[test]
+    fn partial_failure_reports_only_rejected_or_remaining_files() {
+        let dir = tempdir().unwrap();
+        let paths = [
+            dir.path().join("moved.png"),
+            dir.path().join("locked.png"),
+            dir.path()
+                .join("a".repeat(150))
+                .join("b".repeat(150))
+                .join("long.png"),
+            PathBuf::from(r"\\host\share\photo.png"),
+        ];
+        fs::write(&paths[1], b"untouched").unwrap();
+        let mut results = vec![Ok(()), Ok(())];
+        for path in &paths[2..] {
+            results.push(checked_path(path, &mut HashMap::new(), |_| {
+                panic!("unsafe path queued")
+            }));
+        }
+        reconcile(
+            &paths,
+            &mut results,
+            Err(AppError::RecycleBin("aborted".into())),
+        );
+        assert!(results[0].is_ok());
+        assert!(
+            results[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("aborted")
+        );
+        assert!(results[2..].iter().all(Result::is_err));
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"untouched");
     }
 
     #[test]
@@ -456,11 +734,22 @@ mod tests {
         );
         add(dir, "original.webp", &target, &webp, 5);
         add(dir, "lossy.webp", &target, &lossy, 6);
-        let catalog = Catalog::scan_dir(dir).unwrap();
-        let rescue = |sha: Option<&str>| catalog.rescue(&target, &img, sha).unwrap().unwrap();
+        let catalog = Catalog::scan_dir(dir, None).unwrap();
+        let rescue = |sha: Option<&str>| {
+            catalog
+                .rescue(&target, &img, ImageEncodingKind::WebPLossless, sha, None)
+                .unwrap()
+                .unwrap()
+        };
         assert!(
             catalog
-                .rescue(&target, &img, Some("different"))
+                .rescue(
+                    &target,
+                    &img,
+                    ImageEncodingKind::WebPLossless,
+                    Some("different"),
+                    None
+                )
                 .unwrap()
                 .is_none()
         );

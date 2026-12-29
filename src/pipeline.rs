@@ -11,7 +11,7 @@ use std::{
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::{Mutex, atomic::Ordering},
+    sync::{Condvar, Mutex, atomic::Ordering},
 };
 use windows_sys::Win32::{
     Foundation::FILETIME,
@@ -28,31 +28,91 @@ fn extension(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub fn collect_input_files(inputs: &[PathBuf]) -> AppResult<Vec<PathBuf>> {
+pub(crate) fn check_cancel(cancel: Option<&CancelFlag>) -> AppResult<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(AppError::Cancelled);
+    }
+    Ok(())
+}
+
+fn enumerate(
+    inputs: &[PathBuf],
+    cancel: Option<&CancelFlag>,
+    warnings: &mut Vec<(PathBuf, String)>,
+) -> AppResult<Vec<PathBuf>> {
+    check_cancel(cancel)?;
     let mut files = BTreeMap::new();
     for input in inputs {
-        for item in walkdir::WalkDir::new(input).follow_root_links(false) {
-            let ent = item.map_err(io::Error::from)?;
-            if ent.file_type().is_file()
-                && matches!(extension(ent.path()).as_str(), "png" | "webp" | "jxl")
+        check_cancel(cancel)?;
+        for item in walkdir::WalkDir::new(input)
+            .follow_root_links(true)
+            .follow_links(false)
+        {
+            check_cancel(cancel)?;
+            let ent = match item {
+                Ok(ent) => ent,
+                Err(e) if e.depth() > 0 => {
+                    warnings.push((e.path().unwrap_or(input).to_owned(), e.to_string()));
+                    continue;
+                }
+                Err(e) => return Err(io::Error::from(e).into()),
+            };
+            let path = ent.path();
+            if !ent.file_type().is_file()
+                || !matches!(extension(path).as_str(), "png" | "webp" | "jxl")
+                || matches!(
+                    extension(&path.with_extension("")).as_str(),
+                    "original" | "vrc-original"
+                )
             {
-                let p = std::path::absolute(ent.path())?;
-                files.entry(p.to_string_lossy().to_lowercase()).or_insert(p);
+                continue;
             }
+            let p = std::path::absolute(path)?;
+            files.entry(p.to_string_lossy().to_lowercase()).or_insert(p);
         }
     }
+    check_cancel(cancel)?;
     Ok(files.into_values().collect())
 }
 
-pub fn scan_uncompressed_pngs(root: &Path) -> AppResult<ScanResult> {
-    let files: Vec<_> = collect_input_files(&[root.to_owned()])?
-        .into_iter()
-        .filter(|p| extension(p) == "png")
-        .collect();
-    let mut total_bytes = 0;
-    for p in &files {
-        total_bytes += fs::metadata(p)?.len()
+pub fn collect_input_files(inputs: &[PathBuf]) -> AppResult<Vec<PathBuf>> {
+    let mut warnings = Vec::new();
+    let files = enumerate(inputs, None, &mut warnings)?;
+    report_warnings(warnings);
+    Ok(files)
+}
+
+fn report_warnings(warnings: Vec<(PathBuf, String)>) {
+    for (path, message) in warnings {
+        eprintln!("警告: {}: {message}", path.display());
     }
+}
+
+pub fn scan_uncompressed_pngs(root: &Path) -> AppResult<ScanResult> {
+    scan_uncompressed_pngs_cancellable(root, None)
+}
+
+pub fn scan_uncompressed_pngs_cancellable(
+    root: &Path,
+    cancel: Option<CancelFlag>,
+) -> AppResult<ScanResult> {
+    let mut warnings = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0;
+    for path in enumerate(&[root.to_owned()], cancel.as_ref(), &mut warnings)? {
+        check_cancel(cancel.as_ref())?;
+        if extension(&path) == "png" {
+            match fs::metadata(&path) {
+                Ok(m) => {
+                    total_bytes += m.len();
+                    files.push(path);
+                }
+                Err(e) => warnings.push((path, e.to_string())),
+            }
+        }
+    }
+    report_warnings(warnings);
+    check_cancel(cancel.as_ref())?;
     Ok(ScanResult { files, total_bytes })
 }
 
@@ -85,6 +145,11 @@ impl Task<'_> {
             Self::Index(o) => o.dry_run,
         }
     }
+    fn strips_png(self) -> bool {
+        matches!(self, Self::Restore(o) if !o.keep_metadata && o.allow_strip_existing_png
+            && o.original_action != OriginalFileAction::Keep)
+    }
+
     fn destination(self, p: &Path, kind: ImageEncodingKind) -> Result<PathBuf, SkipReason> {
         let ext = match self {
             Self::Compress(o) => {
@@ -97,14 +162,7 @@ impl Task<'_> {
                 }
                 o.format.extension()
             }
-            Self::Restore(o) => {
-                if kind == ImageEncodingKind::Png
-                    && (o.keep_metadata || o.original_action == OriginalFileAction::Keep)
-                {
-                    return Err(SkipReason::AlreadyTargetFormat);
-                }
-                "png"
-            }
+            Self::Restore(_) => "png",
             Self::Index(_) => return Ok(p.to_owned()),
         };
         if kind.format_str() == ext {
@@ -128,6 +186,27 @@ fn copy_times(from: &File, to: &File) -> AppResult<()> {
     Ok(())
 }
 
+fn move_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::path::{Component, Prefix};
+    let path = std::path::absolute(path)?;
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= windows_sys::Win32::Foundation::MAX_PATH as usize
+        && let Some(Component::Prefix(prefix)) = path.components().next()
+    {
+        match prefix.kind() {
+            Prefix::Disk(_) => {
+                wide.splice(..0, r"\\?\".encode_utf16());
+            }
+            Prefix::UNC(..) => {
+                wide.splice(..2, r"\\?\UNC\".encode_utf16());
+            }
+            _ => {}
+        }
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
 struct Staged {
     path: PathBuf,
     writer: Option<File>,
@@ -143,15 +222,9 @@ impl Drop for Staged {
 
 impl Staged {
     fn create(dest: &Path, bytes: &[u8]) -> AppResult<Self> {
-        let mut name = dest.as_os_str().to_owned();
-        name.push(".tmp");
-        let file = File::options()
-            .write(true)
-            .create_new(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&name)?;
+        let (path, file) = metadata::create_temp(dest)?;
         let mut stage = Self {
-            path: name.into(),
+            path,
             writer: Some(file),
         };
         let file = stage.writer.as_mut().unwrap();
@@ -165,19 +238,15 @@ impl Staged {
         copy_times(&file, &tmp)?;
         drop(tmp);
         drop(file);
-        let wide = |p: &Path| {
-            p.as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect::<Vec<_>>()
-        };
+        let from = move_path(&self.path)?;
+        let to = move_path(dest)?;
         let flags = MOVEFILE_WRITE_THROUGH
             | if replace {
                 MOVEFILE_REPLACE_EXISTING
             } else {
                 0
             };
-        if unsafe { MoveFileExW(wide(&self.path).as_ptr(), wide(dest).as_ptr(), flags) } == 0 {
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
         self.path.clear();
@@ -269,7 +338,77 @@ fn backup_name(path: &Path, action: OriginalFileAction) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
+fn backup_source(path: &Path, dest: &Path, source: &mut File, hash: &str) -> AppResult<()> {
+    if fs::hard_link(path, dest).is_ok() {
+        return Ok(());
+    }
+    copy_backup(source, dest, hash)
+}
+
+fn copy_backup(source: &mut File, dest: &Path, hash: &str) -> AppResult<()> {
+    use std::io::Seek;
+    source.rewind()?;
+    // create_new prevents overwriting a backup created after the conflict check.
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dest)?;
+    let mut backup = Staged {
+        path: dest.to_owned(),
+        writer: Some(file),
+    };
+    let file = backup.writer.as_mut().unwrap();
+    io::copy(source, file)?;
+    file.sync_all()?;
+    if metadata::sha256(&fs::read(dest)?) != hash {
+        return Err(AppError::Verification("Backup hash mismatch".into()));
+    }
+    copy_times(source, file)?;
+    backup.path.clear();
+    Ok(())
+}
+
+const PIXEL_LIMIT: u64 = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct PixelGate {
+    used: Mutex<u64>,
+    available: Condvar,
+}
+
+struct Permit<'a>(&'a PixelGate, u64);
+
+impl PixelGate {
+    fn acquire(&self, pixels: u64) -> Permit<'_> {
+        // An oversized image can still run when it owns the entire budget.
+        let cost = pixels.min(PIXEL_LIMIT);
+        let mut used = self.used.lock().unwrap();
+        while *used + cost > PIXEL_LIMIT {
+            used = self.available.wait(used).unwrap();
+        }
+        *used += cost;
+        Permit(self, cost)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap() -= self.1;
+        self.0.available.notify_all();
+    }
+}
+
+fn process(
+    path: &Path,
+    task: Task,
+    lookup: &Lookup,
+    gate: &PixelGate,
+    cancel: Option<&CancelFlag>,
+) -> AppResult<Work> {
+    if matches!(task, Task::Restore(_)) && extension(path) == "png" && !task.strips_png() {
+        return Ok(skip(SkipReason::AlreadyTargetFormat));
+    }
     let mut source = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -280,6 +419,12 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
     let input_bytes = bytes.len() as u64;
     let mut header = formats::header(path, &bytes)?;
     let kind = header.kind;
+    if task.strips_png()
+        && kind == ImageEncodingKind::Png
+        && header.metadata == ImageMetadata::default()
+    {
+        return Ok(skip(SkipReason::AlreadyTargetFormat));
+    }
     let dest = match task.destination(path, kind) {
         Err(reason) => return Ok(skip(reason)),
         Ok(p) => p,
@@ -289,8 +434,7 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
         return Ok(skip(SkipReason::OutputConflict));
     }
     let action = task.action();
-    let backup = (same && action != OriginalFileAction::Delete && !matches!(task, Task::Index(_)))
-        .then(|| backup_name(path, action));
+    let backup = (same && !matches!(task, Task::Index(_))).then(|| backup_name(path, action));
     if let Some(p) = &backup
         && p.try_exists()?
     {
@@ -321,6 +465,7 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
             },
         ));
     }
+    let _permit = gate.acquire(u64::from(header.width) * u64::from(header.height));
     let mut img = formats::decode_pixels(&header, &bytes)?;
     let mut m = header.metadata;
     drop(bytes);
@@ -339,7 +484,7 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
                 .map(String::as_str)
         });
         if let Some(catalog) = lookup.drives.get(&drive(path))
-            && let Some(r) = catalog.rescue(path, &img, hash)?
+            && let Some(r) = catalog.rescue(path, &img, kind, hash, cancel)?
         {
             img = r.image;
             let orig_sha256 = hash
@@ -366,12 +511,7 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
         },
         Task::Index(_) => unreachable!(),
     };
-    let stage = match Staged::create(&dest, &encoded) {
-        Err(AppError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Ok(skip(SkipReason::OutputConflict));
-        }
-        v => v?,
-    };
+    let stage = Staged::create(&dest, &encoded)?;
     drop(encoded);
     let output_bytes = fs::metadata(&stage.path)?.len();
     if matches!(task,Task::Compress(o) if !o.force && output_bytes>=input_bytes) {
@@ -395,7 +535,7 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
     }
     if let Some(p) = &backup {
         // A same-name replacement would otherwise unlink the source before the Shell batch.
-        fs::hard_link(path, p)?;
+        backup_source(path, p, &mut source, &input_hash)?;
     }
     if let Err(e) = stage.commit(source, &dest, same) {
         if let Some(p) = &backup {
@@ -406,7 +546,7 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
         }
         return Err(e);
     }
-    if action != OriginalFileAction::Keep && (!same || backup.is_some()) {
+    if action != OriginalFileAction::Keep {
         pending.cleanup = Some(Cleanup {
             source: backup.unwrap_or_else(|| path.to_owned()),
             input_hash,
@@ -427,7 +567,7 @@ fn process(path: &Path, task: Task, lookup: &Lookup) -> AppResult<Work> {
 #[derive(Default)]
 struct Batch {
     summary: BatchSummary,
-    records: BTreeMap<PathBuf, Vec<MetadataJsonlRecord>>,
+    records: Vec<(MetadataJsonlRecord, bool)>,
     originals: Vec<Cleanup>,
 }
 
@@ -442,10 +582,14 @@ impl Batch {
         let outcome = match result {
             Ok((outcome, pending)) => {
                 if let Some(r) = pending.record {
-                    self.records
-                        .entry(path.parent().unwrap().to_owned())
-                        .or_default()
-                        .push(r)
+                    let rescued = matches!(
+                        outcome,
+                        FileOutcome::Converted {
+                            rescued_from_recycle: true,
+                            ..
+                        }
+                    );
+                    self.records.push((r, rescued));
                 }
                 self.originals.extend(pending.cleanup);
                 outcome
@@ -475,10 +619,8 @@ impl Batch {
             FileOutcome::Skipped { reason } => {
                 s.skipped += 1;
                 if *reason == SkipReason::OutputConflict {
-                    s.warnings.push((
-                        path.to_owned(),
-                        "出力先または一時ファイルが既に存在します".into(),
-                    ))
+                    s.warnings
+                        .push((path.to_owned(), "出力先または退避先が既に存在します".into()))
                 }
             }
             FileOutcome::Failed { message } => {
@@ -498,77 +640,83 @@ impl Batch {
         }
     }
 
-    fn finish(mut self, action: OriginalFileAction) -> BatchSummary {
+    fn flush(&mut self, dir: &Path, action: OriginalFileAction) {
         let s = &mut self.summary;
-        for (dir, rows) in self.records {
-            if let Err(e) = metadata::upsert_metadata_jsonl(&dir, &rows) {
-                s.errors.push((dir, e.to_string()))
-            }
+        let records = std::mem::take(&mut self.records);
+        let originals = std::mem::take(&mut self.originals);
+        if !records.is_empty()
+            && let Err(e) =
+                metadata::upsert_updates(dir, records.iter().map(|(r, rescued)| (r, *rescued)))
+        {
+            s.errors.push((dir.join("metadata.jsonl"), e.to_string()));
+            return;
         }
-        for group in self.originals.chunks(200) {
-            let mut trash = Vec::new();
-            let mut pairs = Vec::new();
-            for item in group {
-                if let Err(e) = item.check() {
-                    s.errors.push((item.source.clone(), e.to_string()));
-                    continue;
-                }
-                match action {
-                    OriginalFileAction::Trash => {
-                        trash.push(item.source.clone());
-                        pairs.extend(item.rescued.as_ref());
-                    }
-                    OriginalFileAction::Delete => {
-                        if let Err(e) = fs::remove_file(&item.source) {
-                            s.errors.push((item.source.clone(), e.to_string()));
-                        }
-                    }
-                    OriginalFileAction::Keep => {}
-                }
-            }
-            if let Err(e) = recycle_bin::move_to_recycle_bin(&trash) {
-                s.errors.push((trash[0].clone(), e.to_string()));
+        let mut trash = Vec::new();
+        for item in originals {
+            if let Err(e) = item.check() {
+                s.errors.push((item.source, e.to_string()));
                 continue;
             }
-            for pair in pairs {
-                if let Err(e) = pair.remove_pair() {
-                    s.warnings.push((pair.path().to_owned(), e.to_string()))
+            match action {
+                OriginalFileAction::Trash => trash.push(item),
+                OriginalFileAction::Delete => {
+                    if let Err(e) = fs::remove_file(&item.source) {
+                        s.errors.push((item.source, e.to_string()));
+                    }
                 }
+                OriginalFileAction::Keep => {}
             }
         }
-        self.summary
+        let paths: Vec<_> = trash.iter().map(|item| item.source.clone()).collect();
+        for (item, result) in trash.into_iter().zip(recycle_bin::recycle_each(&paths)) {
+            if let Err(e) = result {
+                s.errors.push((item.source, e.to_string()));
+            } else if let Some(pair) = item.rescued
+                && let Err(e) = pair.remove_pair()
+            {
+                s.warnings.push((pair.path().to_owned(), e.to_string()));
+            }
+        }
     }
 }
 
-fn build_lookup(files: &[PathBuf], s: &mut BatchSummary) -> Lookup {
-    let mut lookup = Lookup::default();
-    let mut dirs = std::collections::HashSet::new();
-    for p in files {
-        if extension(p) == "png" {
-            continue;
+type ScanCatalog = fn(&Path, Option<&CancelFlag>) -> AppResult<Catalog>;
+
+impl Lookup {
+    fn prepare(
+        &mut self,
+        path: &Path,
+        s: &mut BatchSummary,
+        cancel: Option<&CancelFlag>,
+        scan: ScanCatalog,
+    ) -> AppResult<()> {
+        let vol = drive(path);
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.drives.entry(vol.clone()) {
+            let catalog = match scan(path, cancel) {
+                Ok(c) => c,
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(e) => {
+                    s.warnings.push((vol, e.to_string()));
+                    Catalog::default()
+                }
+            };
+            entry.insert(catalog);
         }
-        let vol = drive(p);
-        lookup.drives.entry(vol.clone()).or_insert_with(|| {
-            Catalog::scan(p).unwrap_or_else(|e| {
-                s.warnings.push((vol, e.to_string()));
-                Catalog::default()
-            })
-        });
-        let dir = p.parent().unwrap();
-        if dirs.insert(dir) {
-            match metadata::load_records(dir) {
-                Ok(rows) => {
-                    for r in rows.into_values() {
-                        if let Some(h) = r.orig_sha256 {
-                            lookup.hashes.insert(dir.join(r.stem), h);
-                        }
+        let dir = path.parent().unwrap();
+        self.hashes.clear();
+        match metadata::load_records(dir) {
+            Ok(rows) => {
+                for r in rows.into_values() {
+                    check_cancel(cancel)?;
+                    if let Some(h) = r.orig_sha256 {
+                        self.hashes.insert(dir.join(r.stem), h);
                     }
                 }
-                Err(e) => s.warnings.push((dir.to_owned(), e.to_string())),
             }
+            Err(e) => s.warnings.push((dir.to_owned(), e.to_string())),
         }
+        check_cancel(cancel)
     }
-    lookup
 }
 
 fn run(
@@ -576,56 +724,71 @@ fn run(
     task: Task,
     progress: Option<ProgressCallback>,
     cancel: Option<CancelFlag>,
+    scan: ScanCatalog,
 ) -> AppResult<BatchSummary> {
-    let files = collect_input_files(inputs)?;
+    let cancel = cancel.as_ref();
     let mut batch = Batch::default();
+    let files = enumerate(inputs, cancel, &mut batch.summary.warnings)?;
     batch.summary.total = files.len();
-    let cancelled = || {
-        cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-    };
-    if files.is_empty() || cancelled() {
+    if files.is_empty() {
         return Ok(batch.summary);
     }
-    let lookup = if matches!(task,Task::Restore(o) if o.recycle_lookup && !o.dry_run) {
-        build_lookup(&files, &mut batch.summary)
-    } else {
-        Lookup::default()
-    };
-    // Equal stems can target the same output and JSONL row.
-    let mut groups = BTreeMap::<String, Vec<PathBuf>>::new();
-    for p in files {
-        groups
-            .entry(p.with_extension("").to_string_lossy().to_lowercase())
-            .or_default()
-            .push(p)
-    }
-    let batch = Mutex::new(batch);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 4))
         .unwrap_or(2)
-        .min(groups.len());
+        .min(files.len());
+    let mut dirs = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+    for p in files {
+        check_cancel(cancel)?;
+        dirs.entry(p.parent().unwrap().to_owned())
+            .or_default()
+            .push(p);
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()
         .map_err(io::Error::other)?;
-    pool.install(|| {
-        groups
-            .into_values()
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .for_each(|group| {
-                for path in group {
-                    if cancelled() {
-                        break;
+    let gate = PixelGate::default();
+    let mut lookup = Lookup::default();
+    for (dir, paths) in dirs {
+        if matches!(task, Task::Restore(o) if o.recycle_lookup && !o.dry_run)
+            && let Some(path) = paths.iter().find(|p| extension(p) != "png")
+        {
+            lookup.prepare(path, &mut batch.summary, cancel, scan)?;
+        }
+        for chunk in paths.chunks(200) {
+            // Equal stems can target the same output and JSONL row.
+            let mut groups = BTreeMap::<String, Vec<&Path>>::new();
+            for path in chunk {
+                groups
+                    .entry(path.file_stem().unwrap().to_string_lossy().to_lowercase())
+                    .or_default()
+                    .push(path);
+            }
+            let pending = Mutex::new(&mut batch);
+            let result = pool.install(|| {
+                groups.into_par_iter().try_for_each(|(_, group)| {
+                    for path in group {
+                        if check_cancel(cancel).is_err() {
+                            break;
+                        }
+                        let result = process(path, task, &lookup, &gate, cancel);
+                        if matches!(result, Err(AppError::Cancelled)) {
+                            return Err(AppError::Cancelled);
+                        }
+                        pending.lock().unwrap().accept(path, result, &progress);
                     }
-                    let result = process(&path, task, &lookup);
-                    batch.lock().unwrap().accept(&path, result, &progress);
-                }
-            })
-    });
-    Ok(batch.into_inner().unwrap().finish(task.action()))
+                    Ok(())
+                })
+            });
+            batch.flush(&dir, task.action());
+            result?;
+            if check_cancel(cancel).is_err() {
+                return Ok(batch.summary);
+            }
+        }
+    }
+    Ok(batch.summary)
 }
 
 pub fn run_compress(
@@ -634,7 +797,13 @@ pub fn run_compress(
     progress: Option<ProgressCallback>,
     cancel: Option<CancelFlag>,
 ) -> AppResult<BatchSummary> {
-    run(inputs, Task::Compress(options), progress, cancel)
+    run(
+        inputs,
+        Task::Compress(options),
+        progress,
+        cancel,
+        Catalog::scan,
+    )
 }
 
 pub fn run_restore(
@@ -643,7 +812,13 @@ pub fn run_restore(
     progress: Option<ProgressCallback>,
     cancel: Option<CancelFlag>,
 ) -> AppResult<BatchSummary> {
-    run(inputs, Task::Restore(options), progress, cancel)
+    run(
+        inputs,
+        Task::Restore(options),
+        progress,
+        cancel,
+        Catalog::scan,
+    )
 }
 
 pub fn run_index(
@@ -652,7 +827,13 @@ pub fn run_index(
     progress: Option<ProgressCallback>,
     cancel: Option<CancelFlag>,
 ) -> AppResult<BatchSummary> {
-    run(inputs, Task::Index(options), progress, cancel)
+    run(
+        inputs,
+        Task::Index(options),
+        progress,
+        cancel,
+        Catalog::scan,
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -691,8 +872,144 @@ mod tests {
             verify(&dest, &stage.path, &img, &metadata, false, false),
             Err(AppError::Verification(_))
         ));
+        let temp = stage.path.clone();
         drop(stage);
-        assert!(!dir.path().join("x.png.tmp").exists());
+        assert!(!temp.exists());
         assert_eq!(fs::read(dest).unwrap(), bytes);
+    }
+
+    #[test]
+    fn verified_copy_fallback_preserves_existing_backup_and_discards_bad_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("backup");
+        let data = b"original bytes";
+        fs::write(&src, data).unwrap();
+        let mut source = File::open(&src).unwrap();
+        assert!(matches!(
+            copy_backup(&mut source, &dst, "wrong"),
+            Err(AppError::Verification(_))
+        ));
+        assert!(!dst.exists());
+        copy_backup(&mut source, &dst, &metadata::sha256(data)).unwrap();
+        assert!(copy_backup(&mut source, &dst, "wrong").is_err());
+        assert_eq!(fs::read(&dst).unwrap(), data);
+    }
+
+    #[test]
+    fn mock_restore_rejects_edited_lossless_and_unrelated_lossy_despite_matching_hash() {
+        use crate::recycle_bin::tests::add;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let src = dir.join("test.webp");
+        let dst = dir.join("test.png");
+        let bin = dir.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let original = DecodedImage {
+            width: 32,
+            height: 32,
+            rgba: [60, 80, 100, 255].repeat(1024),
+            has_alpha: false,
+        };
+        let meta = ImageMetadata {
+            xmp: Some(b"<xmp/>".to_vec()),
+            ..Default::default()
+        };
+        let bytes = formats::png_codec::encode(&original, &meta, true).unwrap();
+        add(&bin, "test.png", &dst, &bytes, 1);
+        let current = ImageMetadata {
+            orig_sha256: Some(metadata::sha256(&bytes)),
+            ..Default::default()
+        };
+        let opts = RestoreOptions {
+            original_action: OriginalFileAction::Keep,
+            ..Default::default()
+        };
+        let restore = |img: &DecodedImage, lossless| {
+            let encoded = formats::webp_codec::encode(img, &current, lossless, 90.).unwrap();
+            fs::write(&src, encoded).unwrap();
+            let summary = run(
+                std::slice::from_ref(&src),
+                Task::Restore(&opts),
+                None,
+                None,
+                |target, cancel| Catalog::scan_dir(&target.parent().unwrap().join("bin"), cancel),
+            )
+            .unwrap();
+            assert!(summary.errors.is_empty(), "{summary:?}");
+            assert_eq!(summary.converted, 1);
+            assert!(
+                src.exists() && bin.join("$Itest.png").exists() && bin.join("$Rtest.png").exists()
+            );
+            summary.rescued_from_recycle
+        };
+        let mut edited = original.clone();
+        edited.rgba[0] += 1;
+        assert_eq!(
+            recycle_bin::compute_thumbnail_16x16(&edited),
+            recycle_bin::compute_thumbnail_16x16(&original)
+        );
+        assert_eq!(restore(&edited, true), 0);
+        assert_eq!(formats::decode_image(&dst).unwrap().0, edited);
+        fs::remove_file(&dst).unwrap();
+
+        edited.rgba.fill(255);
+        assert_eq!(restore(&edited, false), 0);
+        assert_eq!(
+            formats::decode_image(&dst).unwrap().0,
+            formats::decode_image(&src).unwrap().0
+        );
+        assert_eq!(
+            metadata::load_records(dir).unwrap()["test"].mode,
+            "restored_from_lossy"
+        );
+        fs::remove_file(&dst).unwrap();
+
+        assert_eq!(restore(&original, false), 1);
+        assert_eq!(fs::read(&dst).unwrap(), bytes);
+        assert_eq!(
+            metadata::load_records(dir).unwrap()["test"].mode,
+            "lossless"
+        );
+    }
+
+    #[test]
+    fn cancelled_catalog_is_not_treated_as_a_missing_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.webp");
+        fs::write(&path, []).unwrap();
+        let result = run(
+            &[path],
+            Task::Restore(&RestoreOptions::default()),
+            None,
+            None,
+            |_, _| Err(AppError::Cancelled),
+        );
+        assert!(matches!(result, Err(AppError::Cancelled)));
+    }
+
+    #[test]
+    fn long_unc_paths_keep_server_and_share() {
+        let path = format!(
+            r"\\server\share\{}\{}\photo.png",
+            "x".repeat(150),
+            "y".repeat(120)
+        );
+        let wide = move_path(Path::new(&path)).unwrap();
+        assert_eq!(
+            String::from_utf16(&wide[..wide.len() - 1]).unwrap(),
+            format!(r"\\?\UNC\{}", &path[2..])
+        );
+    }
+
+    #[test]
+    fn oversized_image_uses_entire_pixel_budget() {
+        let gate = PixelGate::default();
+        let permit = gate.acquire(PIXEL_LIMIT + 1);
+        assert_eq!(*gate.used.lock().unwrap(), PIXEL_LIMIT);
+        drop(permit);
+        let _a = gate.acquire(10_000);
+        let _b = gate.acquire(20_000);
+        assert_eq!(*gate.used.lock().unwrap(), 30_000);
     }
 }

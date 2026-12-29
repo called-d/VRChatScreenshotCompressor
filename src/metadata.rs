@@ -5,7 +5,9 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Write},
-    path::Path,
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
 
@@ -56,6 +58,8 @@ struct Xmp {
     vrc: VrcMetadataRecord,
     created: Option<String>,
     photoshop: Option<String>,
+    legacy_world: Option<String>,
+    creator: Option<String>,
 }
 
 impl Xmp {
@@ -66,9 +70,11 @@ impl Xmp {
         }
         let slot = match name {
             "vrc:WorldID" => &mut self.vrc.world_id,
+            "vrc:World" => &mut self.legacy_world,
             "vrc:WorldDisplayName" => &mut self.vrc.world_name,
             "vrc:AuthorID" => &mut self.vrc.author_id,
-            "dc:creator" => &mut self.vrc.author_name,
+            "xmp:Author" => &mut self.vrc.author_name,
+            "dc:creator" => &mut self.creator,
             "xmp:CreatorTool" => &mut self.vrc.creator_tool,
             "xmp:CreateDate" => &mut self.created,
             "photoshop:DateCreated" => &mut self.photoshop,
@@ -156,6 +162,8 @@ impl Xmp {
                 }
             }
         }
+        packet.vrc.world_id = packet.vrc.world_id.or(packet.legacy_world.take());
+        packet.vrc.author_name = packet.vrc.author_name.or(packet.creator.take());
         packet
     }
 }
@@ -338,7 +346,18 @@ fn normalize(r: &mut MetadataJsonlRecord) {
     }
 }
 
-pub fn merge_record(old: &MetadataJsonlRecord, mut r: MetadataJsonlRecord) -> MetadataJsonlRecord {
+pub fn merge_record(old: &MetadataJsonlRecord, r: MetadataJsonlRecord) -> MetadataJsonlRecord {
+    merge(old, r, false)
+}
+
+fn merge(
+    old: &MetadataJsonlRecord,
+    mut r: MetadataJsonlRecord,
+    rescued: bool,
+) -> MetadataJsonlRecord {
+    if !rescued && old.mode == "restored_from_lossy" && r.mode == "lossless" {
+        r.mode.clone_from(&old.mode);
+    }
     normalize(&mut r);
     r.orig_bytes = old.orig_bytes;
     r.orig_sha256 = old.orig_sha256.clone().or(r.orig_sha256);
@@ -389,10 +408,40 @@ pub(crate) fn load_records(dir: &Path) -> AppResult<Records> {
     Ok(read(dir)?.0)
 }
 
+pub(crate) fn create_temp(dest: &Path) -> io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dest.with_file_name(format!(".vrc-{}-{id}.tmp", std::process::id()));
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(&path)
+        {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            other => return Ok((path, other?)),
+        }
+    }
+}
+
 pub fn upsert_metadata_jsonl(dir: &Path, records: &[MetadataJsonlRecord]) -> AppResult<()> {
+    upsert_updates(dir, records.iter().map(|r| (r, false)))
+}
+
+pub(crate) fn upsert_updates<'a>(
+    dir: &Path,
+    records: impl Iterator<Item = (&'a MetadataJsonlRecord, bool)>,
+) -> AppResult<()> {
+    // Unique staging names alone would allow concurrent read-modify-write cycles.
+    let _lock = File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE)
+        .open(dir.join("metadata.jsonl.lock"))?;
     let dest = dir.join("metadata.jsonl");
-    let temp = dir.join("metadata.jsonl.tmp");
-    let mut file = File::create_new(&temp)?;
+    let (temp, mut file) = create_temp(&dest)?;
     let result = (|| -> AppResult<()> {
         let (mut rows, damaged) = read(dir)?;
         if let Some(raw) = damaged {
@@ -408,11 +457,11 @@ pub fn upsert_metadata_jsonl(dir: &Path, records: &[MetadataJsonlRecord]) -> App
             b.sync_all()?;
             eprintln!("Original index saved to {}", backup.display());
         }
-        for r in records {
+        for (r, rescued) in records {
             let mut row = r.clone();
             normalize(&mut row);
             if let Some(old) = rows.get(&row.stem) {
-                row = merge_record(old, row)
+                row = merge(old, row, rescued)
             }
             rows.insert(row.stem.clone(), row);
         }

@@ -4,8 +4,9 @@ use crate::types::{
     RestoreOptions, SkipReason,
 };
 use crate::{config, pipeline};
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +38,7 @@ restore: WebP / JPEG XL を PNG に戻す
   --trash | --delete | --keep
                          元の WebP / JXL の扱い（既定: --trash ごみ箱へ移動）
   --strip-metadata       メタデータを復元せずプレーンな PNG を出力する
+                         （--trash か --delete も指定すると、既存の PNG からもメタデータを除去する）
   --no-recycle-lookup    ごみ箱内の元ファイルを探さず、現在のファイルからデコードする
   --no-jsonl             metadata.jsonl を更新しない
   --dry-run              変換せずに対象ファイル数と処理予定だけを表示する
@@ -78,8 +80,45 @@ enum Operation {
     Index,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// 値は、実行ファイルのアイコンにドロップされたパス。
+    Gui(Vec<PathBuf>),
+    Cli,
+}
+
+/// `args` には実行ファイル名を除いた引数を渡す。
+///
+/// GUI を起動するのは、引数がないか、すべて実在するパスの場合に限る。
+/// サブコマンドの誤記などは CLI に渡し、引数の誤りとして終了させる。
+pub fn launch_mode(args: &[OsString]) -> LaunchMode {
+    let is_command = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| matches!(arg, "compress" | "restore" | "index" | "help"));
+    if !is_command
+        && args
+            .iter()
+            .all(|arg| !is_flag(arg) && Path::new(arg).exists())
+    {
+        LaunchMode::Gui(args.iter().map(PathBuf::from).collect())
+    } else {
+        LaunchMode::Cli
+    }
+}
+
+fn is_flag(arg: &OsStr) -> bool {
+    arg.as_encoded_bytes().starts_with(b"-")
+}
+
 /// `args` には実行ファイル名を除いた引数を渡す。
 pub fn run_cli(args: &[String]) -> ExitCode {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    run_cli_os(&args)
+}
+
+/// Unicode として不正な文字を含むパスも、そのまま処理対象にできる `run_cli`。
+pub fn run_cli_os(args: &[OsString]) -> ExitCode {
     match parse_args(args) {
         Ok(Command::Help) => {
             print_line(HELP);
@@ -146,6 +185,7 @@ fn execute(command: Command) -> ExitCode {
         }
     }
 
+    let count_only = operation == Operation::Index && dry_run;
     let planned = Arc::new(AtomicUsize::new(0));
     let progress: ProgressCallback = {
         let planned = Arc::clone(&planned);
@@ -153,7 +193,9 @@ fn execute(command: Command) -> ExitCode {
             if is_planned(&event.outcome) {
                 planned.fetch_add(1, Ordering::Relaxed);
             }
-            print_line(&progress_line(&event));
+            if !count_only {
+                print_line(&progress_line(&event));
+            }
         })
     };
     let result: AppResult<BatchSummary> = match &command {
@@ -171,8 +213,11 @@ fn execute(command: Command) -> ExitCode {
 
     match result {
         Ok(summary) => {
-            let text = if dry_run {
-                dry_run_text(&summary, planned.load(Ordering::Relaxed))
+            let planned = planned.load(Ordering::Relaxed);
+            let text = if count_only {
+                index_dry_run_text(planned)
+            } else if dry_run {
+                dry_run_text(&summary, planned)
             } else {
                 summary_text(operation, &summary)
             };
@@ -196,22 +241,26 @@ fn execute(command: Command) -> ExitCode {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<Command, String> {
+fn parse_args(args: &[OsString]) -> Result<Command, String> {
     let Some((name, rest)) = args.split_first() else {
         return Ok(Command::Help);
     };
-    let operation = match name.as_str() {
+    let name = name.to_string_lossy();
+    let operation = match &*name {
         "help" | "-h" | "--help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
         "compress" => Operation::Compress,
         "restore" => Operation::Restore,
         "index" => Operation::Index,
-        other => return Err(format!("不明なコマンドまたはオプションです: {other}")),
+        other if is_flag(OsStr::new(other)) => {
+            return Err(format!("不明なオプションです: {other}"));
+        }
+        other => return Err(format!("不明なコマンドか、存在しないパスです: {other}")),
     };
     parse_operation(operation, rest)
 }
 
-fn parse_operation(operation: Operation, args: &[String]) -> Result<Command, String> {
+fn parse_operation(operation: Operation, args: &[OsString]) -> Result<Command, String> {
     use Operation::{Compress, Index, Restore};
 
     let mut paths = Vec::new();
@@ -229,16 +278,17 @@ fn parse_operation(operation: Operation, args: &[String]) -> Result<Command, Str
             paths.extend(iter.by_ref().map(PathBuf::from));
             break;
         }
-        if !arg.starts_with('-') {
+        if !is_flag(arg) {
             if arg.is_empty() {
                 return Err("空のパスが指定されています".into());
             }
             paths.push(PathBuf::from(arg));
             continue;
         }
+        let arg = arg.to_string_lossy();
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) => (flag, Some(value.to_owned())),
-            None => (arg.as_str(), None),
+            None => (&*arg, None),
         };
         let takes_value = operation == Compress && matches!(flag, "--format" | "--quality");
         if inline.is_some() && !takes_value {
@@ -246,7 +296,7 @@ fn parse_operation(operation: Operation, args: &[String]) -> Result<Command, Str
         }
         let value = if takes_value {
             inline
-                .or_else(|| iter.next().cloned())
+                .or_else(|| iter.next().map(|v| v.to_string_lossy().into_owned()))
                 .filter(|v| !v.is_empty() && !v.starts_with("--"))
                 .ok_or_else(|| format!("{flag} には値が必要です"))?
         } else {
@@ -297,6 +347,10 @@ fn parse_operation(operation: Operation, args: &[String]) -> Result<Command, Str
             "対象のファイルまたはフォルダ、もしくは --vrc-dir を指定してください".into()
         });
     }
+    let explicit_replace = matches!(
+        action,
+        Some(OriginalFileAction::Trash | OriginalFileAction::Delete)
+    );
     let action = action.unwrap_or(OriginalFileAction::Trash);
     Ok(match operation {
         Compress => {
@@ -313,6 +367,8 @@ fn parse_operation(operation: Operation, args: &[String]) -> Result<Command, Str
             }
         }
         Restore => {
+            // 既存の PNG は、置換することまで明示されたときだけ書き換える。
+            restore.allow_strip_existing_png = !restore.keep_metadata && explicit_replace;
             restore.original_action = action;
             restore.write_jsonl = write_jsonl;
             restore.dry_run = dry_run;
@@ -455,6 +511,13 @@ fn dry_run_text(summary: &BatchSummary, planned: usize) -> String {
     )
 }
 
+fn index_dry_run_text(planned: usize) -> String {
+    format!(
+        "対象ファイル: {} 件（ドライラン: metadata.jsonl は変更していません）",
+        format_count(planned)
+    )
+}
+
 pub(crate) fn error_text(error: &AppError) -> String {
     match error {
         AppError::Io(e) => format!("ファイルの読み書きに失敗しました: {e}"),
@@ -530,7 +593,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Command, String> {
-        parse_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        parse_args(&args.iter().map(OsString::from).collect::<Vec<_>>())
     }
 
     fn compress(args: &[&str]) -> (Vec<PathBuf>, bool, CompressOptions) {
@@ -643,6 +706,81 @@ mod tests {
         assert_eq!(options.original_action, OriginalFileAction::Delete);
         assert!(!options.keep_metadata && !options.recycle_lookup && !options.write_jsonl);
         assert!(options.dry_run);
+    }
+
+    #[test]
+    fn existing_png_is_stripped_only_with_an_explicit_replacement() {
+        for (args, expected) in [
+            (&["--strip-metadata", "--trash"][..], true),
+            (&["--delete", "--strip-metadata"], true),
+            (&["--strip-metadata"], false),
+            (&["--strip-metadata", "--keep"], false),
+            (&["--trash"], false),
+            (&["--delete"], false),
+        ] {
+            let args = [&["restore", "a.png"], args].concat();
+            let (_, options) = restore(&args);
+            assert_eq!(options.allow_strip_existing_png, expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn paths_that_are_not_valid_unicode_are_preserved() {
+        use std::os::windows::ffi::OsStringExt;
+        let path = OsString::from_wide(&[0x61, 0xd800, 0x62]);
+        for args in [
+            vec!["restore".into(), path.clone()],
+            vec!["restore".into(), "--".into(), path.clone()],
+        ] {
+            match parse_args(&args) {
+                Ok(Command::Restore { paths, .. }) => assert_eq!(paths, [PathBuf::from(&path)]),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn launch_mode_opens_the_gui_only_for_existing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.png");
+        std::fs::write(&file, b"").unwrap();
+        let (dir, file) = (dir.path().as_os_str(), file.as_os_str());
+        let missing = PathBuf::from(dir).join("missing.png");
+        let mode = |args: &[&OsStr]| {
+            launch_mode(&args.iter().map(|a| a.to_os_string()).collect::<Vec<_>>())
+        };
+
+        assert_eq!(mode(&[]), LaunchMode::Gui(Vec::new()));
+        assert_eq!(
+            mode(&[file, dir]),
+            LaunchMode::Gui(vec![file.into(), dir.into()])
+        );
+        let text = OsStr::new;
+        for args in [
+            &[text("compress"), file][..],
+            &[text("help")],
+            &[text("--version")],
+            &[text("compres"), text("--vrc-dir")],
+            &[text("compres"), file],
+            &[file, text("--lossy")],
+            &[file, missing.as_os_str()],
+            &[missing.as_os_str()],
+            &[text("")],
+        ] {
+            assert_eq!(mode(args), LaunchMode::Cli, "{args:?}");
+        }
+        assert_eq!(
+            run_cli_os(&["compres".into(), "--vrc-dir".into()]),
+            ExitCode::from(EXIT_USAGE)
+        );
+    }
+
+    #[test]
+    fn index_dry_run_reports_only_the_count() {
+        assert_eq!(
+            index_dry_run_text(1234),
+            "対象ファイル: 1,234 件（ドライラン: metadata.jsonl は変更していません）"
+        );
     }
 
     #[test]

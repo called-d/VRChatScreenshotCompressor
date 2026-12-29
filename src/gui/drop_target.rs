@@ -20,6 +20,7 @@ pub trait DropHandler {
     fn drag_enter(&self, count: usize, pt: POINT) -> bool;
     fn drag_over(&self, pt: POINT) -> bool;
     fn drag_leave(&self);
+    /// 戻り値は、パスを受け取って処理を予約できたかどうか。
     fn drop_files(&self, paths: Vec<PathBuf>, pt: POINT) -> bool;
 }
 
@@ -187,7 +188,12 @@ unsafe extern "system" fn drop_files(
     unsafe {
         let target = target(this);
         target.has_files.set(false);
-        let paths = with_hdrop(data, file_paths).unwrap_or_default();
+        let copyable = !effect.is_null() && *effect & DROPEFFECT_COPY != 0;
+        let paths = if copyable {
+            with_hdrop(data, file_paths).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let accepted = if paths.is_empty() {
             target.handler.drag_leave();
             false
@@ -266,6 +272,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+    use windows_sys::Win32::Foundation::{E_OUTOFMEMORY, GlobalFree};
     use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows_sys::Win32::UI::Shell::DROPFILES;
 
@@ -273,7 +280,10 @@ mod tests {
     struct Log {
         events: RefCell<Vec<String>>,
         paths: RefCell<Vec<PathBuf>>,
+        refuse_drop: Cell<bool>,
     }
+
+    const IID_IDATA_OBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 
     struct Recorder(Rc<Log>);
 
@@ -293,14 +303,50 @@ mod tests {
         }
         fn drop_files(&self, paths: Vec<PathBuf>, _pt: POINT) -> bool {
             *self.0.paths.borrow_mut() = paths;
-            true
+            !self.0.refuse_drop.get()
         }
     }
 
     #[repr(C)]
     struct FakeDataObject {
         vtbl: *const DataObjectVtbl,
+        refs: AtomicU32,
         paths: Vec<&'static str>,
+    }
+
+    unsafe extern "system" fn fake_query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if out.is_null() || iid.is_null() {
+            return E_POINTER;
+        }
+        unsafe {
+            if same_guid(&*iid, &IID_IUnknown) || same_guid(&*iid, &IID_IDATA_OBJECT) {
+                fake_add_ref(this);
+                *out = this;
+                S_OK
+            } else {
+                *out = std::ptr::null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+
+    unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
+        unsafe {
+            let refs = &(*this.cast::<FakeDataObject>()).refs;
+            refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+    }
+
+    /// 実体はテスト関数のローカル変数なので、参照がなくなっても解放しない。
+    unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+        unsafe {
+            let refs = &(*this.cast::<FakeDataObject>()).refs;
+            refs.fetch_sub(1, Ordering::Relaxed) - 1
+        }
     }
 
     unsafe extern "system" fn fake_get_data(
@@ -320,7 +366,14 @@ mod tests {
             names.push(0);
             let header = size_of::<DROPFILES>();
             let global = GlobalAlloc(GHND, header + names.len() * 2);
+            if global.is_null() {
+                return E_OUTOFMEMORY;
+            }
             let base = GlobalLock(global).cast::<u8>();
+            if base.is_null() {
+                GlobalFree(global);
+                return E_OUTOFMEMORY;
+            }
             base.cast::<DROPFILES>().write_unaligned(DROPFILES {
                 pFiles: header as u32,
                 pt: POINT { x: 0, y: 0 },
@@ -342,9 +395,9 @@ mod tests {
 
     static FAKE_VTBL: DataObjectVtbl = DataObjectVtbl {
         base: IUnknown_Vtbl {
-            QueryInterface: query_interface,
-            AddRef: add_ref,
-            Release: release,
+            QueryInterface: fake_query_interface,
+            AddRef: fake_add_ref,
+            Release: fake_release,
         },
         get_data: fake_get_data,
     };
@@ -352,6 +405,7 @@ mod tests {
     fn fake(paths: Vec<&'static str>) -> FakeDataObject {
         FakeDataObject {
             vtbl: &FAKE_VTBL,
+            refs: AtomicU32::new(1),
             paths,
         }
     }
@@ -407,6 +461,32 @@ mod tests {
                 PathBuf::from(r"D:\folder")
             ]
         );
+    }
+
+    #[test]
+    fn drop_is_refused_without_copy_effect_or_when_not_queued() {
+        const DROPEFFECT_MOVE: u32 = 2;
+        let log = Rc::new(Log::default());
+        let target = DropTargetRef::new(Box::new(Recorder(Rc::clone(&log))));
+        let this = target.as_raw();
+        let mut data = fake(vec![r"C:\a.png"]);
+        let raw = (&raw mut data).cast::<c_void>();
+        let pt = POINTL { x: 1, y: 1 };
+        unsafe {
+            let mut effect = DROPEFFECT_MOVE;
+            drop_files(this, raw, 0, pt, &mut effect);
+            assert_eq!(effect, DROPEFFECT_NONE);
+            drop_files(this, raw, 0, pt, std::ptr::null_mut());
+            assert!(log.paths.borrow().is_empty(), "ハンドラを呼び出さない");
+            assert_eq!(*log.events.borrow(), ["leave", "leave"]);
+
+            log.refuse_drop.set(true);
+            effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            drop_files(this, raw, 0, pt, &mut effect);
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert_eq!(log.paths.borrow().len(), 1);
+        }
+        assert_eq!(data.refs.load(Ordering::Relaxed), 1);
     }
 
     #[test]

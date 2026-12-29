@@ -251,7 +251,9 @@ pub fn encode(
     if let Some(x) = &m.exif {
         write_box(&mut out, b"Exif", &[0; 4], x)?
     }
-    // jpegxl-rs accepts structured color encodings, not arbitrary ICC bytes.
+    // jpegxl-rs 0.17 exposes only structured ColorEncoding (even Custom)
+    // and no JxlEncoderSetICCProfile. Keep the original bytes in uuid
+    // for PNG restoration; ordinary JXL viewers will use the sRGB header.
     if let Some(x) = &m.icc_profile {
         write_box(&mut out, b"uuid", ICC, x)?
     }

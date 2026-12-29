@@ -264,6 +264,7 @@ impl Default for CompressOptions {
 pub struct RestoreOptions {
     pub original_action: OriginalFileAction,
     pub keep_metadata: bool,
+    pub allow_strip_existing_png: bool,
     pub recycle_lookup: bool,
     pub write_jsonl: bool,
     pub dry_run: bool,
@@ -274,6 +275,7 @@ impl Default for RestoreOptions {
         Self {
             original_action: OriginalFileAction::Trash,
             keep_metadata: true,
+            allow_strip_existing_png: false,
             recycle_lookup: true,
             write_jsonl: true,
             dry_run: false,

@@ -7,7 +7,7 @@ mod win;
 mod worker;
 
 use crate::cli::{format_bytes, format_count};
-use crate::config;
+use crate::config::{self, ConfigStatus};
 use crate::types::{
     AppConfig, AppError, AppResult, BatchSummary, CancelFlag, CompressOptions, CompressionMode,
     OriginalFileAction, OutputFormat, RestoreOptions, ScanResult,
@@ -16,8 +16,8 @@ use drop_target::{DropHandler, DropTargetRef};
 use layout::{CLIENT_HEIGHT, CLIENT_WIDTH, DropZone, HitTarget, Layout, Tab};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use win::*;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -50,13 +50,16 @@ const EX_STYLE: u32 = WS_EX_CONTROLPARENT;
 /// これより小さくすると、ドロップゾーンの文字が収まらない。
 const MIN_CLIENT_HEIGHT: i32 = 430;
 
-/// lparam は `worker::post` で渡した `Box<DropRequest>`。
+/// `App::dropped` に値があることだけを伝える。wparam と lparam は使わない。
 const WM_DROPPED: u32 = WM_APP + 2;
 const WM_INITIAL_PATHS: u32 = WM_APP + 3;
 
 const HOVER_TIMER: usize = 1;
 const HOVER_POLL_MS: u32 = 50;
 const HOVER_SWITCH: Duration = Duration::from_millis(300);
+/// 処理中は、`WM_WORKER` が届かなくても完了を検知できるように通知を定期的に確認する。
+const WORKER_TIMER: usize = 2;
+const WORKER_POLL_MS: u32 = 200;
 
 const ID_TAB_COMPRESS: i32 = 100;
 const ID_TAB_RESTORE: i32 = 101;
@@ -151,19 +154,31 @@ impl HoverSwitch {
     }
 }
 
+struct Job {
+    cancel: CancelFlag,
+    mailbox: Arc<worker::Mailbox>,
+}
+
 struct App {
     hwnd: Cell<HWND>,
     dpi: Cell<i32>,
     fonts: RefCell<Fonts>,
     background: GdiObject,
     config: RefCell<AppConfig>,
+    /// 真の間は、ユーザーが設定を変更するまで設定ファイルに書き込まない。
+    protect_config_file: Cell<bool>,
+    custom_quality: Cell<CustomQuality>,
     tab: Cell<Tab>,
     drag: RefCell<Option<Drag>>,
-    job: RefCell<Option<CancelFlag>>,
+    job: RefCell<Option<Job>>,
+    /// ドロップされてから処理を始めるまでの間だけ値が入る。
+    dropped: Mutex<Option<DropRequest>>,
     progress: RefCell<worker::Progress>,
     status: RefCell<String>,
     position: Cell<Option<(i32, i32)>>,
     closing: Cell<bool>,
+    /// 終了確認のメッセージボックスを表示している間だけ真になる。
+    confirming_close: Cell<bool>,
     initial_paths: RefCell<Vec<PathBuf>>,
     drop_target: RefCell<Option<DropTargetRef>>,
     tooltip: Cell<HWND>,
@@ -182,26 +197,40 @@ pub fn run_gui(initial_paths: Vec<PathBuf>) {
         };
         InitCommonControlsEx(&controls);
 
-        let config = config::load_config();
+        let (config, config_status) = config::load_config_with_status();
+        let status = if config_status == ConfigStatus::Unreadable {
+            "設定ファイルを読み込めないため、既定の設定で起動しました"
+        } else {
+            READY_STATUS
+        };
         let app = Box::new(App {
             hwnd: Cell::new(std::ptr::null_mut()),
             dpi: Cell::new(96),
             fonts: RefCell::new(Fonts::new(96)),
             background: GdiObject::brush(WHITE),
             position: Cell::new(config.window_position),
+            protect_config_file: Cell::new(config_status.would_lose_content()),
+            custom_quality: Cell::new(CustomQuality::from_config(&config)),
             config: RefCell::new(config),
             tab: Cell::new(Tab::Compress),
             drag: RefCell::new(None),
             job: RefCell::new(None),
+            dropped: Mutex::new(None),
             progress: RefCell::new(worker::Progress::default()),
-            status: RefCell::new(READY_STATUS.into()),
+            status: RefCell::new(status.into()),
             closing: Cell::new(false),
+            confirming_close: Cell::new(false),
             initial_paths: RefCell::new(initial_paths),
             drop_target: RefCell::new(None),
             tooltip: Cell::new(std::ptr::null_mut()),
         });
         if create_window(&app) {
-            message_loop(app.hwnd.get());
+            let hwnd = app.hwnd.get();
+            message_loop(hwnd);
+            // GetMessageW がエラーを返した場合は、ウィンドウが App を参照したまま残っている。
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd);
+            }
         } else {
             message_box(
                 std::ptr::null_mut(),
@@ -311,7 +340,7 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: lparam の解釈は各メッセージの仕様に従う。独自メッセージの lparam は worker::post で作られたもの。
+    // SAFETY: lparam の解釈は各メッセージの仕様に従う。独自メッセージの lparam は使わない。
     unsafe {
         if message == WM_NCCREATE {
             let create = &*(lparam as *const CREATESTRUCTW);
@@ -377,13 +406,16 @@ unsafe extern "system" fn window_proc(
                 app.check_hover();
                 0
             }
+            WM_TIMER if wparam == WORKER_TIMER => {
+                app.receive_worker();
+                0
+            }
             worker::WM_WORKER => {
-                app.on_worker(worker::take(lparam));
+                app.receive_worker();
                 0
             }
             WM_DROPPED => {
-                let request: DropRequest = worker::take(lparam);
-                app.start_zone(request.zone, request.paths);
+                app.start_dropped();
                 0
             }
             WM_INITIAL_PATHS => {
@@ -397,7 +429,7 @@ unsafe extern "system" fn window_proc(
             WM_ENDSESSION => {
                 if wparam != 0 {
                     app.cancel_job();
-                    app.save_config();
+                    app.save_config_on_exit();
                 }
                 0
             }
@@ -620,7 +652,15 @@ impl App {
         }
     }
 
+    /// ユーザーの操作によらない保存。
+    fn save_config_on_exit(&self) {
+        if !self.protect_config_file.get() {
+            self.save_config();
+        }
+    }
+
     fn update_config(&self, change: impl FnOnce(&mut AppConfig)) {
+        self.protect_config_file.set(false);
         change(&mut self.config.borrow_mut());
         self.save_config();
     }
@@ -662,7 +702,7 @@ impl App {
     }
 
     fn refresh_quality(&self) {
-        let (labels, selected) = quality_items(&self.config.borrow());
+        let (labels, selected) = quality_items(&self.config.borrow(), self.custom_quality.get());
         set_combo_items(child(self.hwnd.get(), ID_QUALITY), &labels, selected);
     }
 
@@ -694,7 +734,7 @@ impl App {
                 return;
             };
             self.update_config(|c| match id {
-                ID_QUALITY => select_quality(c, index),
+                ID_QUALITY => select_quality(c, self.custom_quality.get(), index),
                 ID_ORIGINAL => c.restore_replace_original = index == 0,
                 _ => c.restore_keep_metadata = index == 0,
             });
@@ -755,13 +795,21 @@ impl App {
         if self.is_busy() || self.closing.get() {
             return;
         }
-        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let hwnd = self.hwnd.get();
+        let job = Job {
+            cancel: CancelFlag::default(),
+            mailbox: Arc::new(worker::Mailbox::new(hwnd)),
+        };
         self.progress.replace(worker::Progress::default());
-        if let Err(error) = worker::spawn(self.hwnd.get(), request, Arc::clone(&cancel)) {
+        if let Err(error) =
+            worker::spawn(Arc::clone(&job.mailbox), request, Arc::clone(&job.cancel))
+        {
             self.set_status(format!("処理を開始できませんでした: {error}"));
             return;
         }
-        self.job.replace(Some(cancel));
+        self.job.replace(Some(job));
+        // SAFETY: hwnd は有効なウィンドウ。タイマーは finish_job で止める。
+        unsafe { SetTimer(hwnd, WORKER_TIMER, WORKER_POLL_MS, None) };
         self.set_status(status);
         self.refresh_busy();
     }
@@ -777,13 +825,24 @@ impl App {
     }
 
     fn cancel_job(&self) {
-        if let Some(cancel) = &*self.job.borrow() {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(job) = &*self.job.borrow() {
+            job.cancel.store(true, Ordering::Relaxed);
         } else {
             return;
         }
         set_enabled(self.hwnd.get(), ID_CANCEL_JOB, false);
         self.set_status("中止しています...");
+    }
+
+    fn lock_dropped(&self) -> MutexGuard<'_, Option<DropRequest>> {
+        self.dropped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn start_dropped(&self) {
+        let request = self.lock_dropped().take();
+        if let Some(DropRequest { zone, paths }) = request {
+            self.start_zone(zone, paths);
+        }
     }
 
     fn start_zone(&self, zone: DropZone, paths: Vec<PathBuf>) {
@@ -798,7 +857,14 @@ impl App {
                     paths,
                     compress_options(&config, CompressionMode::Lossy),
                 ),
-                DropZone::Restore => worker::Request::Restore(paths, restore_options(&config)),
+                DropZone::Restore => {
+                    let options = restore_options(&config);
+                    if may_strip_existing_png(&options) {
+                        worker::Request::CountPngs(paths, options)
+                    } else {
+                        worker::Request::Restore(paths, options)
+                    }
+                }
             }
         };
         self.start(request, "処理しています...");
@@ -829,27 +895,43 @@ impl App {
         }
     }
 
-    fn on_worker(&self, message: worker::WorkerMessage) {
-        match message {
-            worker::WorkerMessage::Progress(event) => {
-                self.progress.borrow_mut().apply(&event);
-                // 最後の 1 枚を変換した後に、索引の更新と元ファイルのごみ箱への移動が続く。
-                if event.completed >= event.total {
-                    self.set_status("仕上げの処理をしています...");
-                }
-                self.invalidate_footer();
+    fn receive_worker(&self) {
+        let mailbox = match &*self.job.borrow() {
+            Some(job) => Arc::clone(&job.mailbox),
+            None => return,
+        };
+        // 終了確認の表示中に完了を処理すると、結果のダイアログが重なって開く。
+        let (progress, completion) = mailbox.take(!self.confirming_close.get());
+        if let Some(progress) = progress {
+            // 最後の 1 枚を変換した後に、索引の更新と元ファイルのごみ箱への移動が続く。
+            if progress.completed >= progress.summary.total {
+                self.set_status("仕上げの処理をしています...");
             }
-            worker::WorkerMessage::Scanned(result) => self.on_scanned(result),
-            worker::WorkerMessage::Finished(result) => self.on_finished(result),
+            self.progress.replace(progress);
+            self.invalidate_footer();
+        }
+        match completion {
+            Some(worker::Completion::Scanned(result)) => self.on_scanned(result),
+            Some(worker::Completion::PngsCounted {
+                inputs,
+                options,
+                count,
+            }) => self.on_pngs_counted(inputs, options, count),
+            Some(worker::Completion::Finished { restored, result }) => {
+                self.on_finished(restored, result);
+            }
+            None => {}
         }
     }
 
     /// 処理中の状態を解除し、中止が要求されていたかどうかを返す。
     fn finish_job(&self) -> bool {
+        // SAFETY: 動いていないタイマーを止めても失敗するだけ。
+        unsafe { KillTimer(self.hwnd.get(), WORKER_TIMER) };
         let cancelled = self
             .job
             .take()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+            .is_some_and(|job| job.cancel.load(Ordering::Relaxed));
         self.refresh_busy();
         cancelled
     }
@@ -907,7 +989,44 @@ impl App {
         }
     }
 
-    fn on_finished(&self, result: AppResult<BatchSummary>) {
+    fn on_pngs_counted(
+        &self,
+        inputs: Vec<PathBuf>,
+        mut options: RestoreOptions,
+        count: AppResult<usize>,
+    ) {
+        let hwnd = self.hwnd.get();
+        let cancelled = self.finish_job();
+        if self.close_if_requested() {
+            return;
+        }
+        if cancelled {
+            self.set_status("中止しました");
+            return;
+        }
+        self.set_status(READY_STATUS);
+        let count = match count {
+            Ok(count) => count,
+            Err(error) => {
+                message_box(hwnd, &worker::failure_text(&error), MB_OK | MB_ICONERROR);
+                return;
+            }
+        };
+        if count > 0 {
+            let text = format!(
+                "ドロップされた項目に PNG ファイルが {} 枚含まれています。\n既存 PNG のメタデータも除去して置換しますか？\n\n「いいえ」を選ぶと、既存の PNG は変更せずに WebP / JPEG XL だけを PNG に戻します。",
+                format_count(count)
+            );
+            options.allow_strip_existing_png =
+                message_box(hwnd, &text, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+        }
+        self.start(
+            worker::Request::Restore(inputs, options),
+            "処理しています...",
+        );
+    }
+
+    fn on_finished(&self, restored: bool, result: AppResult<BatchSummary>) {
         let hwnd = self.hwnd.get();
         let flagged = self.finish_job();
         if self.close_if_requested() {
@@ -917,7 +1036,7 @@ impl App {
             Ok(summary) => summary,
             Err(AppError::Cancelled) => {
                 let summary = self.progress.borrow().summary.clone();
-                self.set_status(worker::finished_status(&summary, true));
+                self.set_status(worker::finished_status(&summary, restored, true));
                 return;
             }
             Err(error) => {
@@ -927,7 +1046,7 @@ impl App {
             }
         };
         let cancelled = flagged && self.progress.borrow().completed < summary.total;
-        self.set_status(worker::finished_status(&summary, cancelled));
+        self.set_status(worker::finished_status(&summary, restored, cancelled));
         let report = worker::problem_report(&summary);
         {
             let mut progress = self.progress.borrow_mut();
@@ -963,31 +1082,36 @@ impl App {
 
     fn on_close(&self) {
         let hwnd = self.hwnd.get();
-        if self.closing.get() {
+        if self.closing.get() || self.confirming_close.get() {
             return;
         }
         if self.is_busy() {
+            self.confirming_close.set(true);
             let answer = message_box(
                 hwnd,
                 "処理中です。中止して終了しますか？\n処理中のファイルが片付いてから終了します。",
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             );
-            if answer != IDYES {
-                return;
-            }
-            // 確認中に処理が完了していれば、そのまま終了できる。
-            if self.is_busy() {
+            self.confirming_close.set(false);
+            if answer == IDYES {
                 self.closing.set(true);
                 self.cancel_job();
-                return;
             }
+            // 確認中に完了していれば、ここで結果を表示するかウィンドウを閉じる。
+            self.receive_worker();
+            return;
         }
         // SAFETY: hwnd は有効で、処理中のワーカースレッドはない。
         unsafe { DestroyWindow(hwnd) };
     }
 
     fn on_destroy(&self) {
-        self.save_config();
+        // メッセージボックスを開いたまま破棄された場合に、その続きで新しい処理を始めさせない。
+        self.closing.set(true);
+        if let Some(job) = &*self.job.borrow() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.save_config_on_exit();
         // SAFETY: 登録したスレッドで解除してから、保持していた参照を返す。
         unsafe {
             RevokeDragDrop(self.hwnd.get());
@@ -1006,7 +1130,9 @@ impl App {
     /// メッセージボックスや設定ダイアログの表示中は、親ウィンドウが無効になっている。
     fn accepts_drop(&self) -> bool {
         // SAFETY: hwnd は有効なウィンドウ。
-        !self.is_busy() && unsafe { IsWindowEnabled(self.hwnd.get()) } != 0
+        !self.is_busy()
+            && self.lock_dropped().is_none()
+            && unsafe { IsWindowEnabled(self.hwnd.get()) } != 0
     }
 
     fn drag_enter(&self, count: usize, pt: POINT) -> bool {
@@ -1062,12 +1188,14 @@ impl App {
             return false;
         }
         // ドラッグ元のアプリを待たせないよう、処理の開始は Drop から戻った後に行う。
-        worker::post(
-            self.hwnd.get() as isize,
-            WM_DROPPED,
-            DropRequest { zone, paths },
-        );
-        true
+        let mut dropped = self.lock_dropped();
+        *dropped = Some(DropRequest { zone, paths });
+        // SAFETY: ポインタは渡さない。
+        let posted = unsafe { PostMessageW(self.hwnd.get(), WM_DROPPED, 0, 0) } != 0;
+        if !posted {
+            *dropped = None;
+        }
+        posted
     }
 
     fn paint(&self, dc: HDC) {
@@ -1339,52 +1467,85 @@ const JXL_PRESETS: [(&str, f32); 3] = [("高画質", 0.5), ("標準", 1.0), ("�
 
 fn quality_text(config: &AppConfig) -> String {
     match config.output_format {
-        OutputFormat::WebP => format!("q={}", config.webp_lossy_quality),
-        OutputFormat::Jxl => format!("d={:?}", config.jxl_lossy_distance),
+        OutputFormat::WebP => webp_quality_text(config.webp_lossy_quality),
+        OutputFormat::Jxl => jxl_quality_text(config.jxl_lossy_distance),
+    }
+}
+
+fn webp_quality_text(quality: u8) -> String {
+    format!("q={quality}")
+}
+
+fn jxl_quality_text(distance: f32) -> String {
+    format!("d={distance:?}")
+}
+
+fn webp_preset(quality: u8) -> Option<usize> {
+    WEBP_PRESETS.iter().position(|(_, q)| *q == quality)
+}
+
+fn jxl_preset(distance: f32) -> Option<usize> {
+    JXL_PRESETS
+        .iter()
+        .position(|(_, d)| (d - distance).abs() < 0.001)
+}
+
+/// 起動時の設定ファイルで指定されていた、プリセット以外の品質。
+#[derive(Clone, Copy, Default)]
+struct CustomQuality {
+    webp: Option<u8>,
+    jxl: Option<f32>,
+}
+
+impl CustomQuality {
+    fn from_config(config: &AppConfig) -> Self {
+        let (webp, jxl) = (config.webp_lossy_quality, config.jxl_lossy_distance);
+        Self {
+            webp: webp_preset(webp).is_none().then_some(webp),
+            jxl: jxl_preset(jxl).is_none().then_some(jxl),
+        }
     }
 }
 
 /// 品質コンボボックスの項目と選択位置。
-/// 設定ファイルでプリセット以外の値が指定されていれば、末尾に「カスタム」として加える。
-fn quality_items(config: &AppConfig) -> (Vec<String>, usize) {
-    let (mut labels, selected): (Vec<String>, _) = match config.output_format {
+/// プリセット以外の値があれば、プリセットを選択中でも末尾に「カスタム」として加える。
+fn quality_items(config: &AppConfig, custom: CustomQuality) -> (Vec<String>, usize) {
+    let (mut labels, selected, custom): (Vec<String>, _, _) = match config.output_format {
         OutputFormat::WebP => (
             WEBP_PRESETS
                 .iter()
                 .map(|(name, q)| format!("{name} (q={q})"))
                 .collect(),
-            WEBP_PRESETS
-                .iter()
-                .position(|(_, q)| *q == config.webp_lossy_quality),
+            webp_preset(config.webp_lossy_quality),
+            custom.webp.map(webp_quality_text),
         ),
         OutputFormat::Jxl => (
             JXL_PRESETS
                 .iter()
                 .map(|(name, d)| format!("{name} (d={d:?})"))
                 .collect(),
-            JXL_PRESETS
-                .iter()
-                .position(|(_, d)| (d - config.jxl_lossy_distance).abs() < 0.001),
+            jxl_preset(config.jxl_lossy_distance),
+            custom.jxl.map(jxl_quality_text),
         ),
     };
-    let selected = selected.unwrap_or_else(|| {
-        labels.push(format!("カスタム ({})", quality_text(config)));
-        labels.len() - 1
-    });
+    let selected = selected.unwrap_or(labels.len());
+    labels.extend(custom.map(|text| format!("カスタム ({text})")));
     (labels, selected)
 }
 
-/// 「カスタム」の位置が選ばれた場合は、現在の値をそのまま使う。
-fn select_quality(config: &mut AppConfig, index: usize) {
+/// プリセットより後ろの位置は「カスタム」を表す。
+fn select_quality(config: &mut AppConfig, custom: CustomQuality, index: usize) {
     match config.output_format {
         OutputFormat::WebP => {
-            if let Some((_, quality)) = WEBP_PRESETS.get(index) {
-                config.webp_lossy_quality = *quality;
+            let preset = WEBP_PRESETS.get(index).map(|(_, quality)| *quality);
+            if let Some(quality) = preset.or(custom.webp) {
+                config.webp_lossy_quality = quality;
             }
         }
         OutputFormat::Jxl => {
-            if let Some((_, distance)) = JXL_PRESETS.get(index) {
-                config.jxl_lossy_distance = *distance;
+            let preset = JXL_PRESETS.get(index).map(|(_, distance)| *distance);
+            if let Some(distance) = preset.or(custom.jxl) {
+                config.jxl_lossy_distance = distance;
             }
         }
     }
@@ -1440,6 +1601,11 @@ fn restore_options(config: &AppConfig) -> RestoreOptions {
     }
 }
 
+/// 入力に PNG が含まれていると、既存の PNG を書き換えることになる設定かどうか。
+fn may_strip_existing_png(options: &RestoreOptions) -> bool {
+    !options.keep_metadata && options.original_action != OriginalFileAction::Keep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,30 +1632,44 @@ mod tests {
     #[test]
     fn quality_presets_follow_output_format() {
         let mut config = AppConfig::default();
-        let (labels, selected) = quality_items(&config);
+        let custom = CustomQuality::from_config(&config);
+        let (labels, selected) = quality_items(&config, custom);
         assert_eq!(labels, ["高画質 (q=92)", "標準 (q=85)", "小容量 (q=75)"]);
         assert_eq!(selected, 1);
 
         config.output_format = OutputFormat::Jxl;
-        let (labels, selected) = quality_items(&config);
+        let (labels, selected) = quality_items(&config, custom);
         assert_eq!(labels, ["高画質 (d=0.5)", "標準 (d=1.0)", "小容量 (d=2.0)"]);
         assert_eq!(selected, 1);
 
-        select_quality(&mut config, 2);
+        select_quality(&mut config, custom, 2);
         assert_eq!(config.jxl_lossy_distance, 2.0);
         assert_eq!(config.webp_lossy_quality, 85);
     }
 
     #[test]
-    fn custom_quality_from_config_is_kept() {
+    fn custom_quality_can_be_selected_again_after_a_preset() {
         let mut config = AppConfig {
             webp_lossy_quality: 80,
+            jxl_lossy_distance: 1.5,
             ..AppConfig::default()
         };
-        let (labels, selected) = quality_items(&config);
-        assert_eq!(labels[selected], "カスタム (q=80)");
-        select_quality(&mut config, selected);
+        let custom = CustomQuality::from_config(&config);
+        for (format, label) in [
+            (OutputFormat::WebP, "カスタム (q=80)"),
+            (OutputFormat::Jxl, "カスタム (d=1.5)"),
+        ] {
+            config.output_format = format;
+            let (labels, index) = quality_items(&config, custom);
+            assert_eq!((labels.len(), labels[index].as_str()), (4, label));
+
+            select_quality(&mut config, custom, 0);
+            assert_eq!(quality_items(&config, custom), (labels, 0));
+            select_quality(&mut config, custom, index);
+            assert_eq!(quality_items(&config, custom).1, index);
+        }
         assert_eq!(config.webp_lossy_quality, 80);
+        assert_eq!(config.jxl_lossy_distance, 1.5);
     }
 
     #[test]
@@ -1529,5 +1709,23 @@ mod tests {
         let restore = restore_options(&config);
         assert_eq!(restore.original_action, OriginalFileAction::Trash);
         assert!(!restore.keep_metadata && restore.recycle_lookup && !restore.write_jsonl);
+        assert!(!restore.allow_strip_existing_png);
+    }
+
+    #[test]
+    fn existing_png_needs_confirmation_only_when_stripping_and_replacing() {
+        for (keep_metadata, replace, expected) in [
+            (false, true, true),
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+        ] {
+            let options = restore_options(&AppConfig {
+                restore_keep_metadata: keep_metadata,
+                restore_replace_original: replace,
+                ..AppConfig::default()
+            });
+            assert_eq!(may_strip_existing_png(&options), expected);
+        }
     }
 }

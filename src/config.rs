@@ -1,4 +1,6 @@
 use crate::types::{AppConfig, AppError, AppResult};
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
@@ -13,6 +15,25 @@ use windows_sys::core::GUID;
 const CONFIG_FILE_NAME: &str = "config.json";
 const APP_DIR_NAME: &str = "VRChatScreenshotCompressor";
 
+/// 設定ファイルの読み込み結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigStatus {
+    Loaded,
+    /// 設定ファイルがまだ存在しない。
+    Missing,
+    /// 不正な項目だけを補正し、残りの項目は読み込んだ。
+    Repaired,
+    /// 読み取りに失敗したか JSON として壊れており、全項目が既定値になっている。
+    Unreadable,
+}
+
+impl ConfigStatus {
+    /// 保存すると、ユーザーが書いた内容を失う可能性があるかどうか。
+    pub fn would_lose_content(self) -> bool {
+        matches!(self, Self::Repaired | Self::Unreadable)
+    }
+}
+
 /// 設定の読み書きに使うパス。exe と同じフォルダの `config.json` があればそれを優先する。
 pub fn active_config_path() -> PathBuf {
     let exe = std::env::current_exe().ok();
@@ -23,6 +44,11 @@ pub fn active_config_path() -> PathBuf {
 
 /// 設定ファイルが無い、または壊れている場合は既定値を返す。
 pub fn load_config() -> AppConfig {
+    load_config_with_status().0
+}
+
+/// 設定とあわせて、設定ファイルを正しく読み込めたかどうかを返す。
+pub fn load_config_with_status() -> (AppConfig, ConfigStatus) {
     load_config_from(&active_config_path())
 }
 
@@ -79,31 +105,94 @@ fn resolve_auto_dir(local_low: Option<&Path>, pictures: Option<&Path>) -> Option
 }
 
 fn parse_picture_output_folder(json: &str) -> Option<PathBuf> {
-    let value: serde_json::Value = serde_json::from_str(strip_bom(json)).ok()?;
+    let value: Value = serde_json::from_str(strip_bom(json)).ok()?;
     let folder = value.get("picture_output_folder")?.as_str()?.trim();
     (!folder.is_empty()).then(|| PathBuf::from(folder))
 }
 
-fn load_config_from(path: &Path) -> AppConfig {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|json| serde_json::from_str::<AppConfig>(strip_bom(&json)).ok())
-        .map(sanitize)
-        .unwrap_or_default()
+fn load_config_from(path: &Path) -> (AppConfig, ConfigStatus) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (AppConfig::default(), ConfigStatus::Missing);
+        }
+        Err(_) => return (AppConfig::default(), ConfigStatus::Unreadable),
+    };
+    let json = std::str::from_utf8(&bytes).ok().map(strip_bom);
+    match json.and_then(|json| serde_json::from_str(json).ok()) {
+        Some(Value::Object(items)) => read_items(items),
+        _ => (AppConfig::default(), ConfigStatus::Unreadable),
+    }
 }
 
-/// 手で編集された設定の範囲外の値を、エンコーダが受け付ける範囲に収める。
-fn sanitize(mut config: AppConfig) -> AppConfig {
-    config.webp_lossy_quality = config.webp_lossy_quality.clamp(1, 100);
-    config.jxl_lossy_distance = if config.jxl_lossy_distance.is_finite() {
-        config.jxl_lossy_distance.clamp(0.1, 15.0)
-    } else {
-        AppConfig::default().jxl_lossy_distance
+/// 項目ごとに検証する。型が違う項目は既定値に、範囲外の数値はエンコーダが受け付ける範囲に補正する。
+fn read_items(items: Map<String, Value>) -> (AppConfig, ConfigStatus) {
+    let default = AppConfig::default();
+    let mut items = Items {
+        items,
+        repaired: false,
     };
-    config.vrc_dir_override = config
-        .vrc_dir_override
-        .filter(|p| !p.as_os_str().is_empty());
-    config
+    let config = AppConfig {
+        output_format: items.read("output_format", default.output_format),
+        webp_lossy_quality: items
+            .read_number(
+                "webp_lossy_quality",
+                default.webp_lossy_quality.into(),
+                1.0,
+                100.0,
+            )
+            .round() as u8,
+        jxl_lossy_distance: items.read_number(
+            "jxl_lossy_distance",
+            default.jxl_lossy_distance.into(),
+            0.1,
+            15.0,
+        ) as f32,
+        compress_replace_original: items.read(
+            "compress_replace_original",
+            default.compress_replace_original,
+        ),
+        restore_replace_original: items
+            .read("restore_replace_original", default.restore_replace_original),
+        restore_keep_metadata: items.read("restore_keep_metadata", default.restore_keep_metadata),
+        write_metadata_jsonl: items.read("write_metadata_jsonl", default.write_metadata_jsonl),
+        vrc_dir_override: items
+            .read("vrc_dir_override", default.vrc_dir_override)
+            .filter(|p| !p.as_os_str().is_empty()),
+        always_on_top: items.read("always_on_top", default.always_on_top),
+        window_position: items.read("window_position", default.window_position),
+    };
+    let status = if items.repaired {
+        ConfigStatus::Repaired
+    } else {
+        ConfigStatus::Loaded
+    };
+    (config, status)
+}
+
+struct Items {
+    items: Map<String, Value>,
+    repaired: bool,
+}
+
+impl Items {
+    fn read<T: DeserializeOwned>(&mut self, key: &str, default: T) -> T {
+        match self.items.remove(key).map(serde_json::from_value) {
+            Some(Ok(value)) => value,
+            Some(Err(_)) => {
+                self.repaired = true;
+                default
+            }
+            None => default,
+        }
+    }
+
+    fn read_number(&mut self, key: &str, default: f64, min: f64, max: f64) -> f64 {
+        let value = self.read(key, default);
+        let clamped = value.clamp(min, max);
+        self.repaired |= clamped != value;
+        clamped
+    }
 }
 
 fn save_config_to(path: &Path, config: &AppConfig) -> AppResult<()> {
@@ -198,7 +287,7 @@ mod tests {
         save_config_to(&path, &AppConfig::default()).unwrap();
         save_config_to(&path, &config).unwrap();
 
-        assert_eq!(load_config_from(&path), config);
+        assert_eq!(load_config_from(&path), (config, ConfigStatus::Loaded));
         let entries = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(entries, 1, "一時ファイルが残らない");
     }
@@ -207,9 +296,60 @@ mod tests {
     fn missing_or_broken_config_becomes_default() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CONFIG_FILE_NAME);
-        assert_eq!(load_config_from(&path), AppConfig::default());
-        std::fs::write(&path, "{ broken").unwrap();
-        assert_eq!(load_config_from(&path), AppConfig::default());
+        assert_eq!(
+            load_config_from(&path),
+            (AppConfig::default(), ConfigStatus::Missing)
+        );
+        for broken in [&b"{ broken"[..], b"", b"[1, 2]", b"\xff\xfe{\x00}\x00"] {
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(
+                load_config_from(&path),
+                (AppConfig::default(), ConfigStatus::Unreadable),
+                "{broken:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_items_do_not_reset_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        let load = |json: serde_json::Value| {
+            std::fs::write(&path, json.to_string()).unwrap();
+            load_config_from(&path)
+        };
+
+        let (config, status) = load(serde_json::json!({
+            "output_format": "jxl",
+            "webp_lossy_quality": 256,
+            "compress_replace_original": false,
+            "vrc_dir_override": "D:\\写真",
+            "window_position": [-10, 20],
+        }));
+        let expected = AppConfig {
+            output_format: OutputFormat::Jxl,
+            webp_lossy_quality: 100,
+            compress_replace_original: false,
+            vrc_dir_override: Some(PathBuf::from(r"D:\写真")),
+            window_position: Some((-10, 20)),
+            ..AppConfig::default()
+        };
+        assert_eq!((config, status), (expected, ConfigStatus::Repaired));
+
+        let (config, status) = load(serde_json::json!({
+            "output_format": "avif",
+            "webp_lossy_quality": "high",
+            "jxl_lossy_distance": null,
+            "restore_keep_metadata": 1,
+            "vrc_dir_override": ["x"],
+            "window_position": [1],
+            "always_on_top": true,
+        }));
+        let expected = AppConfig {
+            always_on_top: true,
+            ..AppConfig::default()
+        };
+        assert_eq!((config, status), (expected, ConfigStatus::Repaired));
     }
 
     #[test]
@@ -221,7 +361,7 @@ mod tests {
             "\u{feff}{\"output_format\":\"jxl\",\"webp_lossy_quality\":0,\"jxl_lossy_distance\":99.0,\"vrc_dir_override\":\"\"}",
         )
         .unwrap();
-        let config = load_config_from(&path);
+        let (config, _) = load_config_from(&path);
         assert_eq!(config.output_format, OutputFormat::Jxl);
         assert_eq!(config.webp_lossy_quality, 1);
         assert_eq!(config.jxl_lossy_distance, 15.0);

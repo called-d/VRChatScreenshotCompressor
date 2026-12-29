@@ -339,10 +339,12 @@ fn dry_run_conflicts_and_size_guard() {
         fs::remove_file(&out).unwrap();
         let tmp = out.with_extension(format!("{}.tmp", f.extension()));
         fs::write(&tmp, b"owned by another worker").unwrap();
-        skipped(&p, &o, SkipReason::OutputConflict);
-        assert_eq!(fs::read(&tmp).unwrap(), b"owned by another worker");
-        fs::remove_file(tmp).unwrap();
+        let index_tmp = d.path().join("metadata.jsonl.tmp");
+        fs::write(&index_tmp, b"stale").unwrap();
         one(run_compress(&[p], &o, None, None).unwrap());
+        assert_eq!(fs::read(&tmp).unwrap(), b"owned by another worker");
+        assert_eq!(fs::read(index_tmp).unwrap(), b"stale");
+        assert_eq!(records(d.path()).len(), 1);
         assert!(decode_image(&out).unwrap().0 == img);
     }
 }
@@ -621,4 +623,289 @@ fn retain_source_if_output_disappears_before_cleanup() {
     assert_eq!(s.errors.len(), 1);
     assert_eq!(fs::read(&p).unwrap(), before);
     assert!(!d.path().join("metadata.jsonl").exists());
+}
+
+#[test]
+fn vrchat_author_legacy_world_and_prefixed_png_exif() {
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("actual.png");
+    let mut m = metadata();
+    m.xmp = Some(r#"<rdf:Description vrc:World="wrld_old"><xmp:Author>撮影者 &amp; Co</xmp:Author></rdf:Description>"#.as_bytes().to_vec());
+    m.exif = Some([b"Exif\0\0".as_slice(), &exif(false)].concat());
+    fs::write(&p, png_codec::encode(&image(), &m, true).unwrap()).unwrap();
+    assert_eq!(read_metadata_only(&p).unwrap().0.exif, Some(exif(false)));
+    one(run_index(&[p], &IndexOptions::default(), None, None).unwrap());
+    let row = records(dir.path()).remove(0);
+    let vrc = row.vrc.unwrap();
+    assert_eq!(vrc.author_name.as_deref(), Some("撮影者 & Co"));
+    assert_eq!(vrc.world_id.as_deref(), Some("wrld_old"));
+    assert_eq!(row.exif.unwrap().focal_length_mm, Some(35.0));
+}
+
+#[test]
+fn only_explicit_replacement_strips_existing_png_and_plain_png_is_skipped() {
+    let dir = tempdir().unwrap();
+    let tagged = fixture(dir.path());
+    let original = fs::read(&tagged).unwrap();
+    let plain = dir.path().join("plain.PNG");
+    let bare = png_codec::encode(&image(), &metadata(), false).unwrap();
+    fs::write(&plain, &bare).unwrap();
+    let run = |o: &RestoreOptions| run_restore(&[dir.path().to_owned()], o, None, None).unwrap();
+    let mut o = RestoreOptions {
+        keep_metadata: false,
+        ..restore()
+    };
+    assert_eq!(run(&o).skipped, 2);
+    o.allow_strip_existing_png = true;
+    o.original_action = OriginalFileAction::Keep;
+    assert_eq!(run(&o).skipped, 2);
+    assert_eq!(fs::read(&tagged).unwrap(), original);
+    o.original_action = OriginalFileAction::Delete;
+    let summary = run(&o);
+    assert_eq!(summary.skipped, 1);
+    one(summary);
+    assert_eq!(fs::read(&plain).unwrap(), bare);
+    assert_eq!(fs::read(&tagged).unwrap(), bare);
+    assert_eq!(records(dir.path()).len(), 1);
+    assert_eq!(run(&o).skipped, 2);
+}
+
+#[test]
+fn consecutive_keep_runs_leave_backups_alone() {
+    let dir = tempdir().unwrap();
+    let p = fixture(dir.path());
+    let webp = p.with_extension("webp");
+    let mut o = options(OutputFormat::WebP);
+    one(run_compress(&[p], &o, None, None).unwrap());
+    let original = fs::read(&webp).unwrap();
+    o.original_action = OriginalFileAction::Keep;
+    o.mode = CompressionMode::Lossy;
+    let run = || run_compress(&[dir.path().to_owned()], &o, None, None).unwrap();
+    one(run());
+    let backup = webp.with_extension("original.webp");
+    for name in ["a.vrc-original.PNG", "b.ORIGINAL.png"] {
+        fs::write(dir.path().join(name), b"reserved").unwrap();
+    }
+    let summary = run();
+    assert_eq!((summary.total, summary.skipped), (1, 1));
+    assert_eq!(fs::read(backup).unwrap(), original);
+    assert!(scan_uncompressed_pngs(dir.path()).unwrap().files.is_empty());
+    assert_eq!(
+        collect_input_files(&[dir.path().to_owned()]).unwrap(),
+        [webp]
+    );
+}
+
+#[test]
+fn lossy_history_survives_index_strip_and_lossless_recompression() {
+    let dir = tempdir().unwrap();
+    let png = fixture(dir.path());
+    let webp = png.with_extension("webp");
+    let mut o = options(OutputFormat::WebP);
+    o.mode = CompressionMode::Lossy;
+    one(run_compress(std::slice::from_ref(&png), &o, None, None).unwrap());
+    one(run_restore(&[webp], &restore(), None, None).unwrap());
+    let check = || assert_eq!(records(dir.path())[0].mode, "restored_from_lossy");
+    check();
+    one(run_index(
+        std::slice::from_ref(&png),
+        &IndexOptions::default(),
+        None,
+        None,
+    )
+    .unwrap());
+    check();
+    let strip = RestoreOptions {
+        keep_metadata: false,
+        allow_strip_existing_png: true,
+        ..restore()
+    };
+    one(run_restore(std::slice::from_ref(&png), &strip, None, None).unwrap());
+    check();
+    one(run_compress(&[png], &options(OutputFormat::Jxl), None, None).unwrap());
+    check();
+}
+
+#[test]
+fn cancelled_scan_and_enumeration_stop_before_processing() {
+    let dir = tempdir().unwrap();
+    let png = fixture(dir.path());
+    let cancel = Arc::new(AtomicBool::new(true));
+    assert!(matches!(
+        scan_uncompressed_pngs_cancellable(dir.path(), Some(cancel.clone())),
+        Err(AppError::Cancelled)
+    ));
+    assert!(matches!(
+        run_index(
+            &[dir.path().to_owned()],
+            &IndexOptions::default(),
+            None,
+            Some(cancel)
+        ),
+        Err(AppError::Cancelled)
+    ));
+    assert!(png.exists());
+    assert!(!dir.path().join("metadata.jsonl").exists());
+}
+
+#[test]
+fn directories_and_chunks_are_committed_before_the_next_conversion() {
+    let dir = tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    let img = DecodedImage {
+        width: 1,
+        height: 1,
+        has_alpha: false,
+        rgba: vec![42, 64, 8, 255],
+    };
+    let bytes = png_codec::encode(&img, &Default::default(), false).unwrap();
+    for i in 0..201 {
+        fs::write(a.join(format!("{i:03}.png")), &bytes).unwrap();
+    }
+    fs::write(b.join("next.png"), &bytes).unwrap();
+    let s = run_compress(
+        &[dir.path().to_owned()],
+        &options(OutputFormat::WebP),
+        Some(Arc::new(move |ev| {
+            if ev.completed == 201 {
+                assert_eq!(records(&a).len(), 200);
+                assert!(!a.join("000.png").exists());
+                assert_eq!(ev.current_path, a.join("200.png"));
+            }
+            if ev.completed == 202 {
+                assert_eq!(records(&a).len(), 201);
+                assert!(!a.join("200.png").exists());
+                assert_eq!(ev.current_path, b.join("next.png"));
+            }
+        })),
+        None,
+    )
+    .unwrap();
+    assert!(s.errors.is_empty(), "{s:?}");
+    assert_eq!(s.converted, 202);
+}
+
+#[test]
+fn jsonl_failure_keeps_source_and_long_paths_support_atomic_moves() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("x".repeat(120)).join("y".repeat(120));
+    fs::create_dir_all(&folder).unwrap();
+    let png = fixture(&folder);
+    assert!(png.as_os_str().len() > 260);
+    let webp = png.with_extension("webp");
+    let index = folder.join("metadata.jsonl");
+    fs::create_dir(&index).unwrap();
+    let s = run_compress(
+        std::slice::from_ref(&png),
+        &options(OutputFormat::WebP),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(s.errors.len(), 1, "{s:?}");
+    assert_eq!(s.errors[0].0, index);
+    assert!(png.exists());
+    assert_eq!(decode_image(&webp).unwrap().0, image());
+    fs::remove_dir(index).unwrap();
+    one(run_index(&[webp], &IndexOptions::default(), None, None).unwrap());
+}
+
+#[test]
+fn inaccessible_subdirectory_is_a_warning_and_does_not_skip_siblings() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+    let dir = tempdir().unwrap();
+    let hidden = dir.path().join("blocked");
+    fs::create_dir(&hidden).unwrap();
+    fixture(&hidden);
+    let visible = fixture(dir.path());
+    let _lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&hidden)
+        .unwrap();
+    let summary = run_index(
+        &[dir.path().to_owned()],
+        &IndexOptions::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        summary.warnings.iter().any(|(p, _)| p == &hidden),
+        "{summary:?}"
+    );
+    one(summary);
+    assert_eq!(scan_uncompressed_pngs(dir.path()).unwrap().files, [visible]);
+}
+
+#[test]
+fn scan_can_be_cancelled_while_traversing_a_directory() {
+    let dir = tempdir().unwrap();
+    for n in 0..512 {
+        fs::write(dir.path().join(format!("{n}.png")), []).unwrap();
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let flag = cancel.clone();
+        let scan = scope.spawn(move || {
+            tx.send(()).unwrap();
+            scan_uncompressed_pngs_cancellable(dir.path(), Some(flag))
+        });
+        rx.recv().unwrap();
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(scan.join().unwrap(), Err(AppError::Cancelled)));
+    });
+}
+
+#[test]
+fn edited_lossless_webp_does_not_match_the_old_recycled_png() {
+    let dir = tempdir().unwrap();
+    let png = fixture(dir.path());
+    let webp = png.with_extension("webp");
+    let recycled = dir.path().join("$Rold.png");
+    fs::copy(&png, &recycled).unwrap();
+    one(run_compress(&[png], &options(OutputFormat::WebP), None, None).unwrap());
+    let m = read_metadata_only(&webp).unwrap().0;
+    assert!(m.orig_sha256.is_some());
+    let mut edited = image();
+    edited.rgba[0] ^= 1; // Transparent RGB is invisible in the premultiplied thumbnail.
+    fs::write(&webp, webp_codec::encode(&edited, &m, true, 85.).unwrap()).unwrap();
+    let (current, after, kind) = decode_image(&webp).unwrap();
+    let candidate = decode_image(&recycled).unwrap().0;
+    assert_eq!(after.orig_sha256, m.orig_sha256);
+    assert_eq!(
+        compute_thumbnail_16x16(&candidate),
+        compute_thumbnail_16x16(&current)
+    );
+    assert!(!matches_recycle_pixels(&current, kind, &candidate));
+    assert!(!matches_recycle_pixels(
+        &current,
+        ImageEncodingKind::JxlLossless,
+        &candidate
+    ));
+}
+
+#[test]
+fn long_shell_path_is_reported_by_name_and_original_is_retained() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("a".repeat(120)).join("b".repeat(120));
+    fs::create_dir_all(&folder).unwrap();
+    let png = fixture(&folder);
+    let before = fs::read(&png).unwrap();
+    let o = CompressOptions {
+        original_action: OriginalFileAction::Trash,
+        ..options(OutputFormat::WebP)
+    };
+    let s = run_compress(std::slice::from_ref(&png), &o, None, None).unwrap();
+    assert_eq!(s.converted, 1);
+    assert_eq!(s.errors.len(), 1);
+    assert_eq!(s.errors[0].0, png);
+    assert!(s.errors[0].1.contains("MAX_PATH"), "{s:?}");
+    assert_eq!(fs::read(&png).unwrap(), before);
 }

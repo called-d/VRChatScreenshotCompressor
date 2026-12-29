@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::COLOR_BTNFACE;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -312,17 +312,20 @@ fn browse_folder(owner: HWND, initial: Option<&Path>) -> Option<PathBuf> {
     let initial = initial.filter(|p| p.is_dir()).map(wide);
     let title = wide("VRChat のスクリーンショットフォルダを選択してください");
     let mut path = vec![0u16; 32768];
-    // SAFETY: title と initial はダイアログが閉じるまで生存する。返された PIDL は CoTaskMemFree で解放する。
+    let mut display_name = [0u16; MAX_PATH as usize];
+    // SAFETY: Shell は info の iImage と display_name に書き込むため、どちらも可変の領域を渡す。
+    // title と initial はダイアログが閉じるまで生存する。返された PIDL は CoTaskMemFree で解放する。
     unsafe {
-        let info = BROWSEINFOW {
+        let mut info = BROWSEINFOW {
             hwndOwner: owner,
+            pszDisplayName: display_name.as_mut_ptr(),
             lpszTitle: title.as_ptr(),
             ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
             lpfn: Some(browse_callback),
             lParam: initial.as_ref().map_or(0, |p| p.as_ptr() as LPARAM),
             ..std::mem::zeroed()
         };
-        let pidl = SHBrowseForFolderW(&info);
+        let pidl = SHBrowseForFolderW(&raw mut info);
         if pidl.is_null() {
             return None;
         }

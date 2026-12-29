@@ -136,7 +136,9 @@ pub(super) fn inspect(data: &[u8]) -> AppResult<Header> {
             b"IDAT" => idat = true,
             b"acTL" => return Err(AppError::Unsupported("Animated PNG".into())),
             b"tRNS" => h.alpha = true,
-            b"eXIf" => h.metadata.exif = Some(body.to_vec()),
+            b"eXIf" => {
+                h.metadata.exif = Some(body.strip_prefix(b"Exif\0\0").unwrap_or(body).to_vec())
+            }
             b"iCCP" => {
                 let (_, profile) = split(body)?;
                 h.metadata.icc_profile = Some(inflate(

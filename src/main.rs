@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
 use std::process::ExitCode;
-use vrchat_screenshot_compressor::{cli, gui};
+use vrchat_screenshot_compressor::cli::{self, LaunchMode};
+use vrchat_screenshot_compressor::gui;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, GetFileType, OPEN_EXISTING,
@@ -17,21 +17,16 @@ use windows_sys::core::w;
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let rest = args.get(1..).unwrap_or_default();
-    if rest.first().is_some_and(is_cli_argument) {
-        attach_parent_console();
-        let cli_args: Vec<String> = rest
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        return cli::run_cli(&cli_args);
+    match cli::launch_mode(rest) {
+        LaunchMode::Cli => {
+            attach_parent_console();
+            cli::run_cli_os(rest)
+        }
+        LaunchMode::Gui(paths) => {
+            gui::run_gui(paths);
+            ExitCode::SUCCESS
+        }
     }
-    gui::run_gui(rest.iter().map(PathBuf::from).collect());
-    ExitCode::SUCCESS
-}
-
-fn is_cli_argument(arg: &OsString) -> bool {
-    let arg = arg.to_string_lossy();
-    arg.starts_with('-') || matches!(&*arg, "compress" | "restore" | "index" | "help")
 }
 
 /// 呼び出し元のコンソールに標準出力と標準エラーを接続する。

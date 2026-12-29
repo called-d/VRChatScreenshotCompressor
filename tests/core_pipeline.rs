@@ -580,27 +580,140 @@ fn filename_dates_xmp_fallback_and_sort_order() {
 }
 #[test]
 fn external_jxl_compressed_boxes() {
-    use jpegxl_rs::{encode::Metadata, encoder_builder};
-    let mut encoder = encoder_builder()
-        .lossless(true)
-        .use_container(true)
-        .build()
-        .unwrap();
-    let m = metadata();
-    let mut tiff = vec![0; 4];
-    tiff.extend(m.exif.as_ref().unwrap());
-    encoder.add_metadata(&Metadata::Exif(&tiff), true);
-    encoder.add_metadata(&Metadata::Xmp(m.xmp.as_ref().unwrap()), true);
-    let b = encoder.encode(&[11u8, 21, 31], 1, 1).unwrap();
-    assert!(b.windows(4).any(|t| t == b"brob"));
+    use ::jxl_codec::{Channels, EncodeOptions, Image, Metadata, MetadataKind, Quality, Samples};
+    let mut m = metadata();
+    m.xmp.as_mut().unwrap().extend([b' '; 16384]);
+    let boxes = [
+        Metadata {
+            // MetadataKind::Exif always writes a zero TIFF offset.
+            kind: MetadataKind::Other(*b"Exif"),
+            data: [b"\0\0\0\x06Exif\0\0".as_slice(), m.exif.as_ref().unwrap()].concat(),
+        },
+        Metadata {
+            kind: MetadataKind::Xmp,
+            data: m.xmp.clone().unwrap(),
+        },
+        Metadata {
+            kind: MetadataKind::Other(*b"uuid"),
+            data: [
+                b"VRCSCOMP-ICCP-01".as_slice(),
+                m.icc_profile.as_ref().unwrap(),
+            ]
+            .concat(),
+        },
+    ];
+    let b = ::jxl_codec::encode(
+        &Image::new(1, 1, Channels::Rgb, Samples::U8(&[11, 21, 31])),
+        &EncodeOptions {
+            quality: Quality::Lossless,
+            metadata: &boxes,
+            compress_metadata: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let brob = b.windows(8).position(|t| t == b"brobxml ").unwrap();
     let d = tempdir().unwrap();
     let p = d.path().join("external.jxl");
-    fs::write(&p, b).unwrap();
+    fs::write(&p, &b).unwrap();
     let (img, read, kind) = decode_image(&p).unwrap();
     assert_eq!(kind, ImageEncodingKind::JxlLossless);
     assert_eq!(img.rgba, [11, 21, 31, 255]);
     assert_eq!(read.exif, m.exif);
     assert_eq!(read.xmp, m.xmp);
+    assert_eq!(read.icc_profile, m.icc_profile);
+
+    // Keep the outer container intact but truncate the Brotli payload.
+    let mut truncated = b;
+    let size = u32::from_be_bytes(truncated[brob - 4..brob].try_into().unwrap());
+    truncated.remove(brob - 4 + size as usize - 1);
+    truncated[brob - 4..brob].copy_from_slice(&(size - 1).to_be_bytes());
+    fs::write(&p, truncated).unwrap();
+    assert!(probe_image(&p).is_err());
+}
+
+#[test]
+fn jxl_preserves_opaque_alpha_channel_and_rgb_channel_count() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("opaque.jxl");
+    let mut img = image();
+    for pixel in img.rgba.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    for alpha in [true, false] {
+        img.has_alpha = alpha;
+        for lossless in [true, false] {
+            let bytes = jxl_codec::encode(&img, &ImageMetadata::default(), lossless, 1.0).unwrap();
+            fs::write(&path, bytes).unwrap();
+            let (decoded, _, kind) = decode_image(&path).unwrap();
+            assert_eq!(kind.is_lossy(), !lossless);
+            assert_eq!(decoded.has_alpha, alpha);
+            let (pixels, _) = decoded.rgba.as_chunks::<4>();
+            assert!(pixels.iter().all(|pixel| pixel[3] == 255));
+            if lossless {
+                assert_eq!(decoded.rgba, img.rgba);
+            }
+        }
+    }
+}
+
+#[test]
+fn external_jxl_distinguishes_structured_color_from_embedded_icc() {
+    use ::jxl_codec::{Channels, Color, DecodeOptions, EncodeOptions, Image, Quality, Samples};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("external.jxl");
+    let pixels = image().rgba;
+    let mut img = Image::new(32, 32, Channels::Rgba, Samples::U8(&pixels));
+    let mut options = EncodeOptions {
+        quality: Quality::Distance(2.0),
+        ..Default::default()
+    };
+    let srgb = ::jxl_codec::encode(&img, &options).unwrap();
+    assert!(srgb.starts_with(b"\xff\x0a"));
+    fs::write(&path, &srgb).unwrap();
+    assert_eq!(probe_image(&path).unwrap(), ImageEncodingKind::JxlLossy);
+    assert_eq!(decode_image(&path).unwrap().1.icc_profile, None);
+
+    let icc = ::jxl_codec::decode(&srgb, &DecodeOptions::default())
+        .unwrap()
+        .color
+        .icc
+        .unwrap();
+    // Lossy encoding can replace an sRGB ICC with structured color fields.
+    options.quality = Quality::Lossless;
+    img.color = Color::Icc(&icc);
+    let b = ::jxl_codec::encode(&img, &options).unwrap();
+    assert!(b.starts_with(b"\xff\x0a"));
+    fs::write(&path, b).unwrap();
+    assert_eq!(probe_image(&path).unwrap(), ImageEncodingKind::JxlLossless);
+    let (decoded, metadata, _) = decode_image(&path).unwrap();
+    assert_eq!(metadata.icc_profile, Some(icc));
+    assert_eq!(decoded.rgba, pixels);
+}
+
+#[test]
+fn jxl_lossless_multi_buffer_output_and_truncated_input() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("noise.jxl");
+    let mut seed = 17u32;
+    let img = DecodedImage {
+        width: 128,
+        height: 128,
+        rgba: (0..128 * 128 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect(),
+        has_alpha: true,
+    };
+    let b = jxl_codec::encode(&img, &ImageMetadata::default(), true, 0.0).unwrap();
+    assert!(b.len() > 16 * 1024);
+    fs::write(&path, &b).unwrap();
+    assert!(decode_image(&path).unwrap().0 == img);
+    let start = b.windows(4).position(|s| s == b"jxlc").unwrap() + 4;
+    fs::write(&path, &b[start..b.len() - 1]).unwrap();
+    assert!(decode_image(&path).is_err());
 }
 
 #[test]

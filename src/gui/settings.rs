@@ -37,9 +37,10 @@ const ID_FOLDER_STATE: i32 = 205;
 const ID_ORIGINAL_LABEL: i32 = 206;
 const ID_TRASH: i32 = 207;
 const ID_KEEP: i32 = 208;
+const ID_LICENSES: i32 = 209;
 
 /// 論理座標での `(ID, left, top, right, bottom)`。
-const PLACEMENT: [(i32, i32, i32, i32, i32); 11] = [
+const PLACEMENT: [(i32, i32, i32, i32, i32); 12] = [
     (ID_JSONL, 16, 14, 424, 38),
     (ID_FOLDER_LABEL, 16, 50, 424, 70),
     (ID_FOLDER, 16, 72, 424, 96),
@@ -49,6 +50,7 @@ const PLACEMENT: [(i32, i32, i32, i32, i32); 11] = [
     (ID_ORIGINAL_LABEL, 16, 148, 424, 168),
     (ID_TRASH, 24, 170, 184, 194),
     (ID_KEEP, 192, 170, 400, 194),
+    (ID_LICENSES, 16, 226, 132, 256),
     (IDOK, 228, 226, 322, 256),
     (IDCANCEL, 330, 226, 424, 256),
 ];
@@ -271,7 +273,8 @@ fn create_controls(hwnd: HWND, initial: &AppConfig) {
     label("圧縮時の元ファイルの扱い", ID_ORIGINAL_LABEL);
     button("ごみ箱へ移動", BS_AUTORADIOBUTTON, WS_GROUP, ID_TRASH);
     button("元ファイルを残す", BS_AUTORADIOBUTTON, 0, ID_KEEP);
-    button("OK", BS_DEFPUSHBUTTON, WS_GROUP, IDOK);
+    button("ライセンス...", BS_PUSHBUTTON, WS_GROUP, ID_LICENSES);
+    button("OK", BS_DEFPUSHBUTTON, 0, IDOK);
     button("キャンセル", BS_PUSHBUTTON, 0, IDCANCEL);
 
     set_checked(hwnd, ID_JSONL, initial.write_metadata_jsonl);
@@ -288,6 +291,7 @@ fn apply_theme(hwnd: HWND, mode: ThemeMode) {
         (ID_AUTO, ControlKind::PushButton),
         (ID_TRASH, ControlKind::Toggle),
         (ID_KEEP, ControlKind::Toggle),
+        (ID_LICENSES, ControlKind::PushButton),
         (IDOK, ControlKind::PushButton),
         (IDCANCEL, ControlKind::PushButton),
     ] {
@@ -339,6 +343,11 @@ fn on_command(hwnd: HWND, dialog: &Dialog, id: i32) {
         ID_AUTO => {
             dialog.vrc_dir.replace(None);
             refresh_folder(hwnd, dialog);
+        }
+        ID_LICENSES => {
+            super::licenses::show(hwnd);
+            // SAFETY: 無効な HWND なら失敗するだけで副作用はない。
+            unsafe { SetFocus(child(hwnd, ID_LICENSES)) };
         }
         IDOK => {
             dialog.accepted.replace(Some(AppConfig {

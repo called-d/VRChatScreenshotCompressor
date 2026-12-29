@@ -2,6 +2,7 @@
 
 mod drop_target;
 mod layout;
+mod licenses;
 mod settings;
 mod theme;
 mod win;

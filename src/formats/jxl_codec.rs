@@ -1,11 +1,11 @@
 use super::*;
-use jpegxl_rs::{
-    decode::{ColorProfileTarget, Event, Events, PixelFormat},
-    decoder_builder,
-    encode::{ColorEncoding, EncoderFrame},
-    encoder_builder,
+use ::jxl_codec::{Channels, Quality};
+use jxl_codec_sys as sys;
+use std::{
+    borrow::Cow,
+    mem::MaybeUninit,
+    ptr::{self, NonNull},
 };
-use std::borrow::Cow;
 
 pub(super) const SIGNATURE: &[u8] = b"\0\0\0\x0cJXL \r\n\x87\n";
 const VRC: &[u8; 16] = b"VRCSCOMP-VRCT-01";
@@ -37,24 +37,146 @@ fn metadata_box(m: &mut ImageMetadata, id: &[u8], d: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
-fn decompress_boxes(mut bytes: &[u8], m: &mut ImageMetadata) -> AppResult<()> {
-    let mut decoder = decoder_builder().decompress(true).build().map_err(error)?;
-    let mut session = decoder.session(Events::BOX).map_err(error)?;
-    session.close_input();
-    let mut current = None;
-    loop {
-        match session.process(&mut bytes).map_err(error)? {
-            Event::Box(h) if matches!(&h.box_type, b"Exif" | b"xml " | b"uuid") => {
-                current = Some(h.box_type);
-                session.set_box_buffer(4096).map_err(error)?;
-            }
-            Event::BoxComplete(data) => {
-                metadata_box(m, &current.take().ok_or_else(invalid)?, &data)?
-            }
-            Event::Success if current.is_none() => return Ok(()),
-            Event::Success | Event::NeedMoreInput => return Err(invalid()),
-            _ => {}
+fn pixel_format(channels: Channels) -> sys::JxlPixelFormat {
+    sys::JxlPixelFormat {
+        num_channels: channels.count(),
+        data_type: sys::JXL_TYPE_UINT8,
+        endianness: sys::JXL_NATIVE_ENDIAN,
+        align: 0,
+    }
+}
+
+fn check(status: sys::JxlDecoderStatus) -> AppResult<()> {
+    if status == sys::JXL_DEC_SUCCESS {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+struct Decoder<'a> {
+    handle: NonNull<sys::JxlDecoder>,
+    input: &'a [u8],
+}
+
+impl Drop for Decoder<'_> {
+    fn drop(&mut self) {
+        unsafe { sys::JxlDecoderDestroy(self.handle.as_ptr()) }
+    }
+}
+
+impl<'a> Decoder<'a> {
+    fn new(input: &'a [u8], events: sys::JxlDecoderStatus) -> AppResult<Self> {
+        let handle = NonNull::new(unsafe { sys::JxlDecoderCreate(ptr::null()) })
+            .ok_or_else(|| error("Cannot allocate JPEG XL decoder"))?;
+        let decoder = Self { handle, input };
+        // The decoder borrows input until ReleaseInput or destruction.
+        unsafe {
+            check(sys::JxlDecoderSubscribeEvents(handle.as_ptr(), events))?;
+            check(sys::JxlDecoderSetInput(
+                handle.as_ptr(),
+                input.as_ptr(),
+                input.len(),
+            ))?;
         }
+        Ok(decoder)
+    }
+
+    fn expect(&mut self, event: sys::JxlDecoderStatus) -> AppResult<()> {
+        if unsafe { sys::JxlDecoderProcessInput(self.handle.as_ptr()) } == event {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    }
+
+    fn basic_info(&mut self) -> AppResult<sys::JxlBasicInfo> {
+        self.expect(sys::JXL_DEC_BASIC_INFO)?;
+        let mut info = MaybeUninit::uninit();
+        let info = unsafe {
+            check(sys::JxlDecoderGetBasicInfo(
+                self.handle.as_ptr(),
+                info.as_mut_ptr(),
+            ))?;
+            info.assume_init()
+        };
+        if info.have_animation != 0 || info.bits_per_sample > 8 || info.alpha_bits > 8 {
+            return Err(AppError::Unsupported(
+                "Animated or high bit depth JXL".into(),
+            ));
+        }
+        rgba_len(info.xsize, info.ysize)?;
+        Ok(info)
+    }
+
+    fn embedded_icc(&self) -> AppResult<Option<Vec<u8>>> {
+        let dec = self.handle.as_ptr();
+        let target = sys::JXL_COLOR_PROFILE_TARGET_ORIGINAL;
+        // For structured color, libjxl would synthesize an ICC absent from the file.
+        unsafe {
+            if sys::JxlDecoderGetColorAsEncodedProfile(dec, target, ptr::null_mut())
+                == sys::JXL_DEC_SUCCESS
+            {
+                return Ok(None);
+            }
+            let mut size = 0;
+            check(sys::JxlDecoderGetICCProfileSize(dec, target, &mut size))?;
+            let mut icc = vec![0; size];
+            check(sys::JxlDecoderGetColorAsICCProfile(
+                dec,
+                target,
+                icc.as_mut_ptr(),
+                size,
+            ))?;
+            Ok(Some(icc))
+        }
+    }
+}
+
+fn decompress_boxes(bytes: &[u8], m: &mut ImageMetadata) -> AppResult<()> {
+    let decoder = Decoder::new(bytes, sys::JXL_DEC_BOX | sys::JXL_DEC_BOX_COMPLETE)?;
+    let dec = decoder.handle.as_ptr();
+    unsafe {
+        check(sys::JxlDecoderSetDecompressBoxes(dec, 1))?;
+        sys::JxlDecoderCloseInput(dec);
+    }
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match unsafe { sys::JxlDecoderProcessInput(dec) } {
+            sys::JXL_DEC_SUCCESS => return Ok(()),
+            sys::JXL_DEC_BOX => {}
+            _ => return Err(invalid()),
+        }
+        let mut id = [0u8; 4];
+        check(unsafe { sys::JxlDecoderGetBoxType(dec, id.as_mut_ptr().cast(), 1) })?;
+        if !matches!(&id, b"Exif" | b"xml " | b"uuid") {
+            continue;
+        }
+        data.clear();
+        loop {
+            // Release the buffer before reading or reusing it, even on decode errors.
+            let (status, unused) = unsafe {
+                check(sys::JxlDecoderSetBoxBuffer(
+                    dec,
+                    chunk.as_mut_ptr(),
+                    chunk.len(),
+                ))?;
+                (
+                    sys::JxlDecoderProcessInput(dec),
+                    sys::JxlDecoderReleaseBoxBuffer(dec),
+                )
+            };
+            let used = chunk.len().checked_sub(unused).ok_or_else(invalid)?;
+            data.try_reserve(used).map_err(error)?;
+            data.extend_from_slice(&chunk[..used]);
+            match status {
+                sys::JXL_DEC_BOX_NEED_MORE_OUTPUT if used != 0 => continue,
+                sys::JXL_DEC_BOX_COMPLETE => break,
+                _ => return Err(invalid()),
+            }
+        }
+        metadata_box(m, &id, &data)?;
     }
 }
 
@@ -132,54 +254,53 @@ fn unpack<'a>(bytes: &'a [u8], m: &mut ImageMetadata) -> AppResult<Cow<'a, [u8]>
 pub(super) fn inspect(bytes: &[u8]) -> AppResult<Header> {
     let mut metadata = ImageMetadata::default();
     let stream = unpack(bytes, &mut metadata)?;
-    let mut input = stream.as_ref();
-    let mut decoder = decoder_builder().build().map_err(error)?;
-    let mut session = decoder
-        .session(
-            Events::BASIC_INFO | Events::COLOR_ENCODING | Events::PREVIEW_IMAGE | Events::FRAME,
-        )
-        .map_err(error)?;
-    let mut first = None;
-    loop {
-        match session.process(&mut input).map_err(error)? {
-            Event::BasicInfo(info) => {
-                if info.have_animation == true.into()
-                    || info.bits_per_sample > 8
-                    || info.alpha_bits > 8
-                {
-                    return Err(AppError::Unsupported(
-                        "Animated or high bit depth JXL".into(),
-                    ));
-                }
-                rgba_len(info.xsize, info.ysize)?;
-            }
-            Event::ColorEncoding => {
-                if metadata.icc_profile.is_none()
-                    && session
-                        .color_encoding(ColorProfileTarget::Original)
-                        .is_err()
-                {
-                    metadata.icc_profile = Some(
-                        session
-                            .icc_profile(ColorProfileTarget::Original)
-                            .map_err(error)?,
-                    );
-                }
-                first = input.first().copied();
-            }
-            Event::NeedPreviewOutBuffer => session
-                .alloc_preview_buffer(PixelFormat::default(), None)
-                .map_err(error)?,
-            Event::PreviewImage(_) => first = input.first().copied(),
-            Event::Frame(_) => break,
-            _ => return Err(invalid()),
-        }
+    let mut preview;
+    let mut decoder = Decoder::new(
+        &stream,
+        sys::JXL_DEC_BASIC_INFO
+            | sys::JXL_DEC_COLOR_ENCODING
+            | sys::JXL_DEC_PREVIEW_IMAGE
+            | sys::JXL_DEC_FRAME,
+    )?;
+    let dec = decoder.handle.as_ptr();
+    let info = decoder.basic_info()?;
+    decoder.expect(sys::JXL_DEC_COLOR_ENCODING)?;
+    if metadata.icc_profile.is_none() {
+        metadata.icc_profile = decoder.embedded_icc()?;
     }
-    let info = session.basic_info().ok_or_else(invalid)?;
-    // ReleaseInput at COLOR_ENCODING (or PREVIEW_IMAGE) points to the frame header.
+    if info.have_preview != 0 {
+        decoder.expect(sys::JXL_DEC_NEED_PREVIEW_OUT_BUFFER)?;
+        preview = vec![0u8; rgba_len(info.preview.xsize, info.preview.ysize)?];
+        // The preview allocation outlives the decoder on every return path.
+        check(unsafe {
+            sys::JxlDecoderSetPreviewOutBuffer(
+                dec,
+                &pixel_format(Channels::Rgba),
+                preview.as_mut_ptr().cast(),
+                preview.len(),
+            )
+        })?;
+        decoder.expect(sys::JXL_DEC_PREVIEW_IMAGE)?;
+    }
+
+    // Only COLOR_ENCODING (or PREVIEW_IMAGE) leaves the frame header unread.
+    // FRAME validates it, but the public JxlFrameHeader omits the encoding.
+    let remaining = unsafe { sys::JxlDecoderReleaseInput(dec) };
+    let offset = decoder
+        .input
+        .len()
+        .checked_sub(remaining)
+        .ok_or_else(invalid)?;
+    let frame = &decoder.input[offset..];
+    let first = *frame.first().ok_or_else(invalid)?;
+    unsafe {
+        check(sys::JxlDecoderSetInput(dec, frame.as_ptr(), frame.len()))?;
+        sys::JxlDecoderCloseInput(dec);
+    }
+    decoder.expect(sys::JXL_DEC_FRAME)?;
     // LSB first: all_default, two frame_type bits, then is_modular. Default is VarDCT.
-    let modular = first.ok_or_else(invalid)? & 0b1001 == 0b1000;
-    let kind = if modular && info.uses_original_profile == true.into() {
+    let modular = first & 0b1001 == 0b1000;
+    let kind = if modular && info.uses_original_profile != 0 {
         ImageEncodingKind::JxlLossless
     } else {
         ImageEncodingKind::JxlLossy
@@ -194,15 +315,112 @@ pub(super) fn inspect(bytes: &[u8]) -> AppResult<Header> {
 }
 
 pub(super) fn pixels(data: &[u8]) -> AppResult<Vec<u8>> {
-    let decoder = decoder_builder()
-        .pixel_format(PixelFormat {
-            num_channels: 4,
-            ..Default::default()
-        })
-        .build()
-        .map_err(error)?;
-    let (_, rgba) = decoder.decode_with::<u8>(data).map_err(error)?;
+    let mut rgba;
+    let mut decoder = Decoder::new(data, sys::JXL_DEC_BASIC_INFO | sys::JXL_DEC_FULL_IMAGE)?;
+    let dec = decoder.handle.as_ptr();
+    unsafe { sys::JxlDecoderCloseInput(dec) };
+    let info = decoder.basic_info()?;
+    decoder.expect(sys::JXL_DEC_NEED_IMAGE_OUT_BUFFER)?;
+    rgba = vec![0u8; rgba_len(info.xsize, info.ysize)?];
+    // The decoder checks the supplied length and is dropped before the buffer.
+    check(unsafe {
+        sys::JxlDecoderSetImageOutBuffer(
+            dec,
+            &pixel_format(Channels::Rgba),
+            rgba.as_mut_ptr().cast(),
+            rgba.len(),
+        )
+    })?;
+    decoder.expect(sys::JXL_DEC_FULL_IMAGE)?;
+    decoder.expect(sys::JXL_DEC_SUCCESS)?;
+    drop(decoder);
     Ok(rgba)
+}
+
+struct Encoder(NonNull<sys::JxlEncoder>);
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        unsafe { sys::JxlEncoderDestroy(self.0.as_ptr()) }
+    }
+}
+
+fn bitstream(img: &DecodedImage, channels: Channels, quality: Quality) -> AppResult<Vec<u8>> {
+    let packed;
+    let samples = if channels.has_alpha() {
+        &img.rgba
+    } else {
+        packed = rgb(img);
+        &packed
+    };
+
+    let encoder = Encoder(
+        NonNull::new(unsafe { sys::JxlEncoderCreate(ptr::null()) })
+            .ok_or_else(|| error("Cannot allocate JPEG XL encoder"))?,
+    );
+    let enc = encoder.0.as_ptr();
+    let check = |status| {
+        if status == sys::JXL_ENC_SUCCESS {
+            Ok(())
+        } else {
+            Err(error(format!("JPEG XL encoder error {}", unsafe {
+                sys::JxlEncoderGetError(enc)
+            })))
+        }
+    };
+    // The encoder owns the frame settings. Input samples stay live through CloseInput.
+    unsafe {
+        let mut info = MaybeUninit::zeroed();
+        sys::JxlEncoderInitBasicInfo(info.as_mut_ptr());
+        let mut info = info.assume_init();
+        info.xsize = img.width;
+        info.ysize = img.height;
+        info.uses_original_profile = i32::from(quality == Quality::Lossless);
+        if channels.has_alpha() {
+            info.num_extra_channels = 1;
+            info.alpha_bits = 8;
+        }
+        check(sys::JxlEncoderSetBasicInfo(enc, &info))?;
+        let mut color = MaybeUninit::zeroed();
+        sys::JxlColorEncodingSetToSRGB(color.as_mut_ptr(), 0);
+        check(sys::JxlEncoderSetColorEncoding(enc, color.as_ptr()))?;
+
+        let settings = sys::JxlEncoderFrameSettingsCreate(enc, ptr::null());
+        if settings.is_null() {
+            return Err(error("Cannot allocate JPEG XL frame settings"));
+        }
+        // The verification gate checks channel presence even for fully opaque RGBA.
+        check(sys::JxlEncoderFrameSettingsSetOption(
+            settings,
+            sys::JXL_ENC_FRAME_SETTING_STRIP_ALPHA,
+            0,
+        ))?;
+        match quality {
+            Quality::Lossless => check(sys::JxlEncoderSetFrameLossless(settings, 1))?,
+            Quality::Distance(d) => check(sys::JxlEncoderSetFrameDistance(settings, d))?,
+        }
+        check(sys::JxlEncoderAddImageFrame(
+            settings,
+            &pixel_format(channels),
+            samples.as_ptr().cast(),
+            samples.len(),
+        ))?;
+        sys::JxlEncoderCloseInput(enc);
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let mut next = chunk.as_mut_ptr();
+        let mut available = chunk.len();
+        let status = unsafe { sys::JxlEncoderProcessOutput(enc, &mut next, &mut available) };
+        let written = chunk.len() - available;
+        out.extend_from_slice(&chunk[..written]);
+        match status {
+            sys::JXL_ENC_SUCCESS => return Ok(out),
+            sys::JXL_ENC_NEED_MORE_OUTPUT if written != 0 => continue,
+            _ => check(status)?,
+        }
+    }
 }
 
 fn write_box(out: &mut Vec<u8>, id: &[u8; 4], prefix: &[u8], payload: &[u8]) -> AppResult<()> {
@@ -224,24 +442,13 @@ pub fn encode(
     if !lossless && !(0.1..=15.0).contains(&distance) {
         return Err(error("Invalid distance"));
     }
-    let mut encoder = encoder_builder()
-        .has_alpha(alpha)
-        .lossless(lossless)
-        .quality(if lossless { 0.0 } else { distance })
-        .color_encoding(ColorEncoding::Srgb)
-        .use_container(false)
-        .build()
-        .map_err(error)?;
-    let packed;
-    let frame = if alpha {
-        EncoderFrame::new(&img.rgba).num_channels(4)
+    let channels = if alpha { Channels::Rgba } else { Channels::Rgb };
+    let quality = if lossless {
+        Quality::Lossless
     } else {
-        packed = rgb(img);
-        EncoderFrame::new(&packed).num_channels(3)
+        Quality::Distance(distance)
     };
-    let encoded = encoder
-        .encode_frame(&frame, img.width, img.height)
-        .map_err(error)?;
+    let encoded = bitstream(img, channels, quality)?;
     let stream = unpack(&encoded, &mut ImageMetadata::default())?;
     let mut out = SIGNATURE.to_vec();
     write_box(&mut out, b"ftyp", &[], b"jxl \0\0\0\0jxl ")?;
@@ -251,9 +458,8 @@ pub fn encode(
     if let Some(x) = &m.exif {
         write_box(&mut out, b"Exif", &[0; 4], x)?
     }
-    // jpegxl-rs 0.17 exposes only structured ColorEncoding (even Custom)
-    // and no JxlEncoderSetICCProfile. Keep the original bytes in uuid
-    // for PNG restoration; ordinary JXL viewers will use the sRGB header.
+    // PNG restoration requires byte-exact ICC data even for profiles libjxl
+    // would normalize or reject. Viewers use the sRGB codestream header.
     if let Some(x) = &m.icc_profile {
         write_box(&mut out, b"uuid", ICC, x)?
     }

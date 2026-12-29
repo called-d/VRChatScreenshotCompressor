@@ -30,7 +30,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Ensure Ninja is on PATH
+      - name: Ensure Ninja and libclang are available
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -41,12 +41,23 @@ jobs:
           } elseif (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja --no-progress -y
           }
+          $llvmCandidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            $(if ($vsPath) { Join-Path $vsPath 'VC\Tools\Llvm\x64\bin' })
+          ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'libclang.dll')) }
+          if ($llvmCandidates) {
+            "LIBCLANG_PATH=$($llvmCandidates[0])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            choco install llvm --no-progress -y
+            "LIBCLANG_PATH=$env:ProgramFiles\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
 
       - name: Verify build tools
         shell: pwsh
         run: |
           cmake --version
           ninja --version
+          Write-Host "LIBCLANG_PATH=$env:LIBCLANG_PATH"
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2

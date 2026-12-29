@@ -1,5 +1,7 @@
 # VRChatScreenshotCompressor
 
+[![AI Slop](https://narusenia.github.io/ai-slop-badge/badges/ai-slop-mini-clean.svg)](https://narusenia.github.io/ai-slop-badge/)
+
 VRChat のスクリーンショット（PNG）を、撮影メタデータ（XMP・EXIF・ICC・PNG テキストチャンク）およびファイルの作成・更新日時を保持したまま **WebP** または **JPEG XL (`.jxl`)** へ可逆／非可逆圧縮し、必要に応じて **PNG への復元**も行える Windows 10 (1703 以降) / 11 向けシングルバイナリツールです。
 
 詳細な設計仕様は [docs/spec.md](docs/spec.md) を参照してください。
@@ -25,7 +27,7 @@ VRChat のスクリーンショット（PNG）を、撮影メタデータ（XMP�
 ダウンロードした `.exe` は GitHub CLI で次のように来歴検証できます。
 
 ```powershell
-gh attestation verify VRChatScreenshotCompressor.exe --repo <owner>/VRChatScreenshotCompressor
+gh attestation verify VRChatScreenshotCompressor.exe --repo called-d/VRChatScreenshotCompressor
 ```
 
 ## ローカルビルド手順

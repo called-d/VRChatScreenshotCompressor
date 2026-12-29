@@ -247,8 +247,10 @@ VRChatScreenshotCompressor.exe restore <PATHS>... [OPTIONS]
   --strip-metadata       メタデータを復元せずプレーン PNG を出力する
   --no-recycle-lookup    ごみ箱内の元ファイル探索を行わず現在のファイルからデコードする
   --no-jsonl             metadata.jsonl の更新を行わない
+  --dry-run              復元を行わず対象ファイル数と処理予定のみ出力する
 
 VRChatScreenshotCompressor.exe index [<PATHS>...] [OPTIONS]
   --vrc-dir              VRChat のスクリーンショットフォルダ全体を対象にする
                          （画像を一切変換せず、既存画像のメタデータを走査して metadata.jsonl のみ生成・更新する）
+  --dry-run              書き出しを行わず対象ファイル数のみ出力する
 ```

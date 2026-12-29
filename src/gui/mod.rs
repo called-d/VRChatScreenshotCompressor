@@ -1,3 +1,1533 @@
-use std::path::PathBuf;
+//! Win32 と GDI だけで描画するドロップパッド。
 
-pub fn run_gui(_initial_paths: Vec<PathBuf>) {}
+mod drop_target;
+mod layout;
+mod settings;
+mod win;
+mod worker;
+
+use crate::cli::{format_bytes, format_count};
+use crate::config;
+use crate::types::{
+    AppConfig, AppError, AppResult, BatchSummary, CancelFlag, CompressOptions, CompressionMode,
+    OriginalFileAction, OutputFormat, RestoreOptions, ScanResult,
+};
+use drop_target::{DropHandler, DropTargetRef};
+use layout::{CLIENT_HEIGHT, CLIENT_WIDTH, DropZone, HitTarget, Layout, Tab};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use win::*;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, DT_CENTER, DT_LEFT, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    SetBkMode, TRANSPARENT, UpdateWindow,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Ole::{
+    OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop,
+};
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, ICC_STANDARD_CLASSES, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, TOOLTIPS_CLASSW,
+    TTDT_AUTOPOP, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_BUTTONW, WC_COMBOBOXW,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::{PCWSTR, w};
+
+const CLASS_NAME: PCWSTR = w!("VRChatScreenshotCompressorMain");
+const STYLE: u32 =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN;
+const EX_STYLE: u32 = WS_EX_CONTROLPARENT;
+/// これより小さくすると、ドロップゾーンの文字が収まらない。
+const MIN_CLIENT_HEIGHT: i32 = 430;
+
+/// lparam は `worker::post` で渡した `Box<DropRequest>`。
+const WM_DROPPED: u32 = WM_APP + 2;
+const WM_INITIAL_PATHS: u32 = WM_APP + 3;
+
+const HOVER_TIMER: usize = 1;
+const HOVER_POLL_MS: u32 = 50;
+const HOVER_SWITCH: Duration = Duration::from_millis(300);
+
+const ID_TAB_COMPRESS: i32 = 100;
+const ID_TAB_RESTORE: i32 = 101;
+const ID_TOPMOST: i32 = 102;
+const ID_WEBP: i32 = 110;
+const ID_JXL: i32 = 111;
+const ID_COMPRESS_ALL: i32 = 112;
+const ID_INFO: i32 = 113;
+const ID_QUALITY: i32 = 114;
+const ID_ORIGINAL: i32 = 120;
+const ID_METADATA: i32 = 121;
+const ID_CANCEL_JOB: i32 = 130;
+const ID_SETTINGS: i32 = 131;
+
+const COMPRESS_CONTROLS: [i32; 5] = [ID_WEBP, ID_JXL, ID_COMPRESS_ALL, ID_INFO, ID_QUALITY];
+const RESTORE_CONTROLS: [i32; 2] = [ID_ORIGINAL, ID_METADATA];
+
+const COMPRESS_ALL_HELP: &str =
+    "VRChat のスクリーンショットフォルダの未圧縮の png ファイルを全て可逆圧縮します";
+const READY_STATUS: &str = "ファイルやフォルダをドロップしてください";
+
+const WHITE: u32 = rgb(0xFFFFFF);
+const TEXT: u32 = rgb(0x1F2933);
+const SUBTEXT: u32 = rgb(0x5B6770);
+const DISABLED_TEXT: u32 = rgb(0xA0A8B0);
+const LINE: u32 = rgb(0xD5DCE3);
+const ACCENT: u32 = rgb(0x3A7BD5);
+const ACCENT_LIGHT: u32 = rgb(0xE6F0FA);
+
+struct ZoneStyle {
+    background: u32,
+    border: u32,
+    hot_background: u32,
+    hot_border: u32,
+}
+
+const LOSSLESS_STYLE: ZoneStyle = ZoneStyle {
+    background: rgb(0xF3F6FA),
+    border: rgb(0x6B8CAE),
+    hot_background: ACCENT_LIGHT,
+    hot_border: ACCENT,
+};
+const LOSSY_STYLE: ZoneStyle = ZoneStyle {
+    background: rgb(0xFDF3F3),
+    border: rgb(0xD48A8A),
+    hot_background: rgb(0xFBE4E4),
+    hot_border: rgb(0xC94A4A),
+};
+const RESTORE_STYLE: ZoneStyle = ZoneStyle {
+    background: rgb(0xF4F8F5),
+    border: rgb(0x6E9E7E),
+    hot_background: rgb(0xE2F1E7),
+    hot_border: rgb(0x3B8A57),
+};
+
+struct DropRequest {
+    zone: DropZone,
+    paths: Vec<PathBuf>,
+}
+
+struct Drag {
+    count: usize,
+    target: Option<HitTarget>,
+    hover: HoverSwitch,
+}
+
+/// ドラッグしたまま非アクティブなタブに留まった時間を測る。
+struct HoverSwitch {
+    tab: Option<Tab>,
+    since: Instant,
+}
+
+impl HoverSwitch {
+    fn new(now: Instant) -> Self {
+        Self {
+            tab: None,
+            since: now,
+        }
+    }
+
+    /// 切り替えるべきタブがあれば返す。
+    fn update(&mut self, target: Option<HitTarget>, active: Tab, now: Instant) -> Option<Tab> {
+        let hovered = match target {
+            Some(HitTarget::Tab(tab)) if tab != active => Some(tab),
+            _ => None,
+        };
+        if hovered != self.tab {
+            self.tab = hovered;
+            self.since = now;
+        }
+        hovered.filter(|_| now.duration_since(self.since) >= HOVER_SWITCH)
+    }
+}
+
+struct App {
+    hwnd: Cell<HWND>,
+    dpi: Cell<i32>,
+    fonts: RefCell<Fonts>,
+    background: GdiObject,
+    config: RefCell<AppConfig>,
+    tab: Cell<Tab>,
+    drag: RefCell<Option<Drag>>,
+    job: RefCell<Option<CancelFlag>>,
+    progress: RefCell<worker::Progress>,
+    status: RefCell<String>,
+    position: Cell<Option<(i32, i32)>>,
+    closing: Cell<bool>,
+    initial_paths: RefCell<Vec<PathBuf>>,
+    drop_target: RefCell<Option<DropTargetRef>>,
+    tooltip: Cell<HWND>,
+}
+
+/// GUI を起動し、ウィンドウが閉じられるまで戻らない。
+pub fn run_gui(initial_paths: Vec<PathBuf>) {
+    // SAFETY: OLE の初期化と終了は同じスレッドで対にして呼ぶ。App はメッセージループの終了まで生存する。
+    unsafe {
+        // マニフェストで設定済みの場合は失敗するが、同じ設定なので問題ない。
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let ole = OleInitialize(std::ptr::null());
+        let controls = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES,
+        };
+        InitCommonControlsEx(&controls);
+
+        let config = config::load_config();
+        let app = Box::new(App {
+            hwnd: Cell::new(std::ptr::null_mut()),
+            dpi: Cell::new(96),
+            fonts: RefCell::new(Fonts::new(96)),
+            background: GdiObject::brush(WHITE),
+            position: Cell::new(config.window_position),
+            config: RefCell::new(config),
+            tab: Cell::new(Tab::Compress),
+            drag: RefCell::new(None),
+            job: RefCell::new(None),
+            progress: RefCell::new(worker::Progress::default()),
+            status: RefCell::new(READY_STATUS.into()),
+            closing: Cell::new(false),
+            initial_paths: RefCell::new(initial_paths),
+            drop_target: RefCell::new(None),
+            tooltip: Cell::new(std::ptr::null_mut()),
+        });
+        if create_window(&app) {
+            message_loop(app.hwnd.get());
+        } else {
+            message_box(
+                std::ptr::null_mut(),
+                "ウィンドウを作成できませんでした。",
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        drop(app);
+        if ole >= 0 {
+            OleUninitialize();
+        }
+    }
+}
+
+unsafe fn message_loop(hwnd: HWND) {
+    // SAFETY: msg は GetMessageW が書き込む領域。
+    unsafe {
+        let mut msg = std::mem::zeroed::<MSG>();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+unsafe fn create_window(app: &App) -> bool {
+    // SAFETY: app は run_gui の終了まで生存し、ウィンドウはそれより先に破棄される。
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        // リソースに ID 1 のアイコンがなければ既定のアイコンを使う。
+        let mut icon = LoadIconW(instance, 1 as PCWSTR);
+        if icon.is_null() {
+            icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        }
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            hIcon: icon,
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            lpszClassName: CLASS_NAME,
+            ..std::mem::zeroed()
+        };
+        RegisterClassExW(&class);
+
+        let saved = app.position.get();
+        let (x, y) = saved.unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
+        let title = wide(APP_TITLE);
+        let hwnd = CreateWindowExW(
+            EX_STYLE,
+            CLASS_NAME,
+            title.as_ptr(),
+            STYLE,
+            x,
+            y,
+            CLIENT_WIDTH,
+            CLIENT_HEIGHT,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            (&raw const *app).cast(),
+        );
+        if hwnd.is_null() {
+            return false;
+        }
+
+        let mut current = RECT::default();
+        GetWindowRect(hwnd, &mut current);
+        let (x, y) = saved.unwrap_or((current.left, current.top));
+        let (width, height) = window_size(CLIENT_WIDTH, CLIENT_HEIGHT, app.dpi.get());
+        let work = work_area_at(POINT {
+            x: x + width / 2,
+            y: y + scale(16, app.dpi.get()),
+        });
+        let height = height.min(work.bottom - work.top);
+        let (x, y) = clamp_position(x, y, width, height, &work);
+        place(hwnd, &rect(x, y, x + width, y + height));
+
+        app.apply_topmost();
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        UpdateWindow(hwnd);
+        if !app.initial_paths.borrow().is_empty() {
+            PostMessageW(hwnd, WM_INITIAL_PATHS, 0, 0);
+        }
+        true
+    }
+}
+
+/// 論理サイズのクライアント領域を持つウィンドウの、物理ピクセルでの外形サイズ。
+fn window_size(client_width: i32, client_height: i32, dpi: i32) -> (i32, i32) {
+    let mut rc = rect(0, 0, scale(client_width, dpi), scale(client_height, dpi));
+    // SAFETY: rc はローカル変数。
+    unsafe { AdjustWindowRectExForDpi(&mut rc, STYLE, 0, EX_STYLE, dpi as u32) };
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+fn app_from<'a>(hwnd: HWND) -> Option<&'a App> {
+    // SAFETY: USERDATA は WM_NCCREATE から WM_NCDESTROY の間だけ App を指し、App はその間生存する。
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App).as_ref() }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: lparam の解釈は各メッセージの仕様に従う。独自メッセージの lparam は worker::post で作られたもの。
+    unsafe {
+        if message == WM_NCCREATE {
+            let create = &*(lparam as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        }
+        let Some(app) = app_from(hwnd) else {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        match message {
+            WM_CREATE => {
+                app.on_create(hwnd);
+                0
+            }
+            WM_SIZE => {
+                app.arrange();
+                0
+            }
+            WM_MOVE => {
+                if IsIconic(hwnd) == 0 && IsWindowVisible(hwnd) != 0 {
+                    let mut rc = RECT::default();
+                    GetWindowRect(hwnd, &mut rc);
+                    app.position.set(Some((rc.left, rc.top)));
+                }
+                0
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam as *mut MINMAXINFO);
+                let (width, height) = window_size(CLIENT_WIDTH, MIN_CLIENT_HEIGHT, app.dpi.get());
+                info.ptMinTrackSize = POINT {
+                    x: width,
+                    y: height,
+                };
+                0
+            }
+            WM_DPICHANGED => {
+                app.dpi.set((wparam & 0xffff) as i32);
+                app.apply_fonts();
+                place(hwnd, &*(lparam as *const RECT));
+                app.arrange();
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut ps = std::mem::zeroed::<PAINTSTRUCT>();
+                let dc = BeginPaint(hwnd, &mut ps);
+                app.paint(dc);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_DRAWITEM => {
+                app.draw_button(&*(lparam as *const DRAWITEMSTRUCT));
+                1
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                SetBkMode(wparam as HDC, TRANSPARENT as i32);
+                app.background.raw() as LRESULT
+            }
+            WM_COMMAND => {
+                app.on_command((wparam & 0xffff) as i32, (wparam >> 16) as u32);
+                0
+            }
+            WM_TIMER if wparam == HOVER_TIMER => {
+                app.check_hover();
+                0
+            }
+            worker::WM_WORKER => {
+                app.on_worker(worker::take(lparam));
+                0
+            }
+            WM_DROPPED => {
+                let request: DropRequest = worker::take(lparam);
+                app.start_zone(request.zone, request.paths);
+                0
+            }
+            WM_INITIAL_PATHS => {
+                app.confirm_initial_paths();
+                0
+            }
+            WM_CLOSE => {
+                app.on_close();
+                0
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    app.cancel_job();
+                    app.save_config();
+                }
+                0
+            }
+            WM_DESTROY => {
+                app.on_destroy();
+                0
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+struct WindowDropHandler(HWND);
+
+impl DropHandler for WindowDropHandler {
+    fn drag_enter(&self, count: usize, pt: POINT) -> bool {
+        app_from(self.0).is_some_and(|app| app.drag_enter(count, pt))
+    }
+
+    fn drag_over(&self, pt: POINT) -> bool {
+        app_from(self.0).is_some_and(|app| app.drag_over(pt))
+    }
+
+    fn drag_leave(&self) {
+        if let Some(app) = app_from(self.0) {
+            app.end_drag();
+        }
+    }
+
+    fn drop_files(&self, paths: Vec<PathBuf>, pt: POINT) -> bool {
+        app_from(self.0).is_some_and(|app| app.drop_paths(paths, pt))
+    }
+}
+
+impl App {
+    fn on_create(&self, hwnd: HWND) {
+        self.hwnd.set(hwnd);
+        // SAFETY: hwnd は作成中の有効なウィンドウ。
+        self.dpi.set(unsafe { GetDpiForWindow(hwnd) } as i32);
+
+        let button = |text: &str, style: i32, extra: u32, id: i32| {
+            create_child(
+                hwnd,
+                WC_BUTTONW,
+                text,
+                style as u32 | WS_TABSTOP | extra,
+                0,
+                id,
+            )
+        };
+        let combo = |id: i32| {
+            create_child(
+                hwnd,
+                WC_COMBOBOXW,
+                "",
+                CBS_DROPDOWNLIST as u32 | WS_TABSTOP | WS_VSCROLL | WS_GROUP,
+                0,
+                id,
+            )
+        };
+        let shown = WS_VISIBLE | WS_GROUP;
+        button("圧縮する", BS_OWNERDRAW, shown, ID_TAB_COMPRESS);
+        button("PNG に戻す", BS_OWNERDRAW, shown, ID_TAB_RESTORE);
+        button("最前面", BS_OWNERDRAW, shown, ID_TOPMOST);
+        button("WebP", BS_AUTORADIOBUTTON, WS_GROUP, ID_WEBP);
+        button("JPEG XL", BS_AUTORADIOBUTTON, 0, ID_JXL);
+        button("全部圧縮する", BS_OWNERDRAW, WS_GROUP, ID_COMPRESS_ALL);
+        let info = button("全部圧縮するの説明", BS_OWNERDRAW, WS_GROUP, ID_INFO);
+        combo(ID_QUALITY);
+        set_combo_items(
+            combo(ID_ORIGINAL),
+            &[
+                "ごみ箱へ移動して PNG に置換",
+                "元ファイルを残して PNG を生成",
+            ],
+            usize::from(!self.config.borrow().restore_replace_original),
+        );
+        set_combo_items(
+            combo(ID_METADATA),
+            &["PNG チャンクへ復元", "メタデータを除去（プレーン PNG）"],
+            usize::from(!self.config.borrow().restore_keep_metadata),
+        );
+        button("中止", BS_OWNERDRAW, WS_GROUP, ID_CANCEL_JOB);
+        button("設定", BS_OWNERDRAW, shown, ID_SETTINGS);
+
+        let format = self.config.borrow().output_format;
+        set_checked(hwnd, ID_WEBP, format == OutputFormat::WebP);
+        set_checked(hwnd, ID_JXL, format == OutputFormat::Jxl);
+        self.refresh_quality();
+        self.create_tooltip(info);
+        self.apply_fonts();
+        self.select_tab(Tab::Compress);
+
+        let target = DropTargetRef::new(Box::new(WindowDropHandler(hwnd)));
+        // SAFETY: target は WM_DESTROY で RevokeDragDrop するまで App が保持する。
+        let registered = unsafe { RegisterDragDrop(hwnd, target.as_raw()) } >= 0;
+        self.drop_target.replace(Some(target));
+        if !registered {
+            self.set_status("ドロップの受け付けを開始できませんでした。再起動してください");
+        }
+    }
+
+    fn create_tooltip(&self, tool: HWND) {
+        let hwnd = self.hwnd.get();
+        let mut text = wide(COMPRESS_ALL_HELP);
+        // SAFETY: ツールチップは hwnd が所有し、hwnd と同時に破棄される。文字列は登録時にコピーされる。
+        unsafe {
+            let tooltip = CreateWindowExW(
+                WS_EX_TOPMOST,
+                TOOLTIPS_CLASSW,
+                std::ptr::null(),
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                hwnd,
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            );
+            let info = TTTOOLINFOW {
+                // 末尾の lpReserved を含めると、comctl32 v5 では登録に失敗する。
+                cbSize: std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32,
+                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                hwnd,
+                uId: tool as usize,
+                lpszText: text.as_mut_ptr(),
+                ..std::mem::zeroed()
+            };
+            send(tooltip, TTM_ADDTOOLW, 0, &raw const info as LPARAM);
+            send(tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP as usize, 15_000);
+            self.tooltip.set(tooltip);
+        }
+    }
+
+    fn layout(&self) -> Layout {
+        let mut rc = RECT::default();
+        // SAFETY: rc はローカル変数。
+        unsafe { GetClientRect(self.hwnd.get(), &mut rc) };
+        Layout::new(rc.right, rc.bottom, self.dpi.get())
+    }
+
+    fn scaled(&self, value: i32) -> i32 {
+        scale(value, self.dpi.get())
+    }
+
+    fn apply_fonts(&self) {
+        let old = self.fonts.replace(Fonts::new(self.dpi.get()));
+        let normal = self.fonts.borrow().normal.raw() as usize;
+        let hwnd = self.hwnd.get();
+        for id in COMPRESS_CONTROLS.into_iter().chain(RESTORE_CONTROLS) {
+            send(child(hwnd, id), WM_SETFONT, normal, 1);
+        }
+        send(self.tooltip.get(), WM_SETFONT, normal, 1);
+        send(
+            self.tooltip.get(),
+            TTM_SETMAXTIPWIDTH,
+            0,
+            self.scaled(300) as LPARAM,
+        );
+        drop(old);
+    }
+
+    fn arrange(&self) {
+        let hwnd = self.hwnd.get();
+        let l = self.layout();
+        // コンボボックスの高さには、開いたときのリスト部分も含まれる。
+        let combo = |rc: &RECT| rect(rc.left, rc.top, rc.right, rc.bottom + self.scaled(160));
+        for (id, rc) in [
+            (ID_TAB_COMPRESS, l.tab_compress),
+            (ID_TAB_RESTORE, l.tab_restore),
+            (ID_TOPMOST, l.topmost),
+            (ID_WEBP, l.radio_webp),
+            (ID_JXL, l.radio_jxl),
+            (ID_COMPRESS_ALL, l.compress_all),
+            (ID_INFO, l.info),
+            (ID_QUALITY, combo(&l.quality)),
+            (ID_ORIGINAL, combo(&l.original)),
+            (ID_METADATA, combo(&l.metadata)),
+            (ID_CANCEL_JOB, l.cancel),
+            (ID_SETTINGS, l.settings),
+        ] {
+            place(child(hwnd, id), &rc);
+        }
+        self.invalidate();
+    }
+
+    fn invalidate(&self) {
+        // SAFETY: hwnd は有効なウィンドウ。NULL の矩形はクライアント領域全体を表す。
+        unsafe { InvalidateRect(self.hwnd.get(), std::ptr::null(), 0) };
+    }
+
+    fn invalidate_footer(&self) {
+        let footer = self.layout().footer;
+        // SAFETY: invalidate と同じ。
+        unsafe { InvalidateRect(self.hwnd.get(), &footer, 0) };
+    }
+
+    fn invalidate_control(&self, id: i32) {
+        // SAFETY: invalidate と同じ。
+        unsafe { InvalidateRect(child(self.hwnd.get(), id), std::ptr::null(), 0) };
+    }
+
+    fn set_status(&self, text: impl Into<String>) {
+        self.status.replace(text.into());
+        self.invalidate_footer();
+    }
+
+    fn save_config(&self) {
+        let mut config = self.config.borrow_mut();
+        config.window_position = self.position.get();
+        if let Err(error) = config::save_config(&config) {
+            drop(config);
+            self.set_status(format!("設定を保存できませんでした: {error}"));
+        }
+    }
+
+    fn update_config(&self, change: impl FnOnce(&mut AppConfig)) {
+        change(&mut self.config.borrow_mut());
+        self.save_config();
+    }
+
+    fn select_tab(&self, tab: Tab) {
+        let hwnd = self.hwnd.get();
+        self.tab.set(tab);
+        // SAFETY: GetFocus は引数を取らない。
+        let focus = unsafe { GetFocus() };
+        let (hidden, shown): (&[i32], &[i32]) = match tab {
+            Tab::Compress => (&RESTORE_CONTROLS, &COMPRESS_CONTROLS),
+            Tab::Restore => (&COMPRESS_CONTROLS, &RESTORE_CONTROLS),
+        };
+        if !focus.is_null() && hidden.iter().any(|&id| child(hwnd, id) == focus) {
+            let id = match tab {
+                Tab::Compress => ID_TAB_COMPRESS,
+                Tab::Restore => ID_TAB_RESTORE,
+            };
+            // SAFETY: フォーカス先は表示中のボタン。
+            unsafe { SetFocus(child(hwnd, id)) };
+        }
+        for &id in hidden {
+            set_visible(hwnd, id, false);
+        }
+        for &id in shown {
+            set_visible(hwnd, id, true);
+        }
+        self.invalidate_control(ID_TAB_COMPRESS);
+        self.invalidate_control(ID_TAB_RESTORE);
+        self.invalidate();
+    }
+
+    fn set_format(&self, format: OutputFormat) {
+        if self.config.borrow().output_format != format {
+            self.update_config(|c| c.output_format = format);
+            self.refresh_quality();
+            self.invalidate();
+        }
+    }
+
+    fn refresh_quality(&self) {
+        let (labels, selected) = quality_items(&self.config.borrow());
+        set_combo_items(child(self.hwnd.get(), ID_QUALITY), &labels, selected);
+    }
+
+    fn apply_topmost(&self) {
+        let after = if self.config.borrow().always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        // SAFETY: 位置と大きさは変更しない。
+        unsafe {
+            SetWindowPos(
+                self.hwnd.get(),
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        self.invalidate_control(ID_TOPMOST);
+    }
+
+    fn on_command(&self, id: i32, code: u32) {
+        let hwnd = self.hwnd.get();
+        if code == CBN_SELCHANGE && matches!(id, ID_QUALITY | ID_ORIGINAL | ID_METADATA) {
+            let Some(index) = combo_selection(child(hwnd, id)) else {
+                return;
+            };
+            self.update_config(|c| match id {
+                ID_QUALITY => select_quality(c, index),
+                ID_ORIGINAL => c.restore_replace_original = index == 0,
+                _ => c.restore_keep_metadata = index == 0,
+            });
+            return;
+        }
+        // オーナードローのボタンは、素早く 2 回押すと 2 回目に BN_DOUBLECLICKED を送る。
+        if code != BN_CLICKED && code != BN_DOUBLECLICKED {
+            return;
+        }
+        match id {
+            // IsDialogMessageW は Enter キーを IDOK として送る。
+            IDOK => {
+                // SAFETY: GetFocus と GetDlgCtrlID は無効な HWND に対して 0 を返すだけ。
+                unsafe {
+                    let focus = GetFocus();
+                    if GetDlgCtrlID(focus) != IDOK && GetParent(focus) == hwnd {
+                        send(focus, BM_CLICK, 0, 0);
+                    }
+                }
+            }
+            ID_TAB_COMPRESS => self.select_tab(Tab::Compress),
+            ID_TAB_RESTORE => self.select_tab(Tab::Restore),
+            ID_TOPMOST => {
+                self.update_config(|c| c.always_on_top = !c.always_on_top);
+                self.apply_topmost();
+            }
+            ID_WEBP => self.set_format(OutputFormat::WebP),
+            ID_JXL => self.set_format(OutputFormat::Jxl),
+            ID_COMPRESS_ALL => self.scan_all(),
+            ID_INFO => {
+                message_box(hwnd, COMPRESS_ALL_HELP, MB_OK | MB_ICONINFORMATION);
+            }
+            ID_CANCEL_JOB => self.cancel_job(),
+            ID_SETTINGS => self.open_settings(),
+            _ => {}
+        }
+    }
+
+    fn open_settings(&self) {
+        if self.is_busy() {
+            return;
+        }
+        let current = self.config.borrow().clone();
+        if let Some(updated) = settings::show(self.hwnd.get(), &current) {
+            self.update_config(|c| {
+                c.write_metadata_jsonl = updated.write_metadata_jsonl;
+                c.compress_replace_original = updated.compress_replace_original;
+                c.vrc_dir_override = updated.vrc_dir_override;
+            });
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.job.borrow().is_some()
+    }
+
+    fn start(&self, request: worker::Request, status: &str) {
+        if self.is_busy() || self.closing.get() {
+            return;
+        }
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        self.progress.replace(worker::Progress::default());
+        if let Err(error) = worker::spawn(self.hwnd.get(), request, Arc::clone(&cancel)) {
+            self.set_status(format!("処理を開始できませんでした: {error}"));
+            return;
+        }
+        self.job.replace(Some(cancel));
+        self.set_status(status);
+        self.refresh_busy();
+    }
+
+    fn refresh_busy(&self) {
+        let hwnd = self.hwnd.get();
+        let busy = self.is_busy();
+        set_enabled(hwnd, ID_COMPRESS_ALL, !busy);
+        set_enabled(hwnd, ID_SETTINGS, !busy);
+        set_enabled(hwnd, ID_CANCEL_JOB, busy);
+        set_visible(hwnd, ID_CANCEL_JOB, busy);
+        self.invalidate();
+    }
+
+    fn cancel_job(&self) {
+        if let Some(cancel) = &*self.job.borrow() {
+            cancel.store(true, Ordering::Relaxed);
+        } else {
+            return;
+        }
+        set_enabled(self.hwnd.get(), ID_CANCEL_JOB, false);
+        self.set_status("中止しています...");
+    }
+
+    fn start_zone(&self, zone: DropZone, paths: Vec<PathBuf>) {
+        let request = {
+            let config = self.config.borrow();
+            match zone {
+                DropZone::Lossless => worker::Request::Compress(
+                    paths,
+                    compress_options(&config, CompressionMode::Lossless),
+                ),
+                DropZone::Lossy => worker::Request::Compress(
+                    paths,
+                    compress_options(&config, CompressionMode::Lossy),
+                ),
+                DropZone::Restore => worker::Request::Restore(paths, restore_options(&config)),
+            }
+        };
+        self.start(request, "処理しています...");
+    }
+
+    fn scan_all(&self) {
+        if self.is_busy() {
+            return;
+        }
+        let dir = config::detect_vrc_screenshot_dir(&self.config.borrow());
+        match dir {
+            Some(dir) if dir.is_dir() => self.start(
+                worker::Request::Scan(dir),
+                "未圧縮の PNG を集計しています...",
+            ),
+            other => {
+                let looked = other
+                    .map(|d| format!("\n\n確認した場所: {}", d.display()))
+                    .unwrap_or_default();
+                message_box(
+                    self.hwnd.get(),
+                    &format!(
+                        "VRChat のスクリーンショットフォルダが見つかりませんでした。\n右下の設定ボタンからフォルダを指定してください。{looked}"
+                    ),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+    }
+
+    fn on_worker(&self, message: worker::WorkerMessage) {
+        match message {
+            worker::WorkerMessage::Progress(event) => {
+                self.progress.borrow_mut().apply(&event);
+                // 最後の 1 枚を変換した後に、索引の更新と元ファイルのごみ箱への移動が続く。
+                if event.completed >= event.total {
+                    self.set_status("仕上げの処理をしています...");
+                }
+                self.invalidate_footer();
+            }
+            worker::WorkerMessage::Scanned(result) => self.on_scanned(result),
+            worker::WorkerMessage::Finished(result) => self.on_finished(result),
+        }
+    }
+
+    /// 処理中の状態を解除し、中止が要求されていたかどうかを返す。
+    fn finish_job(&self) -> bool {
+        let cancelled = self
+            .job
+            .take()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        self.refresh_busy();
+        cancelled
+    }
+
+    fn close_if_requested(&self) -> bool {
+        if self.closing.get() {
+            // SAFETY: 処理は完了しており、ワーカースレッドからの通知はもう届かない。
+            unsafe { DestroyWindow(self.hwnd.get()) };
+        }
+        self.closing.get()
+    }
+
+    fn on_scanned(&self, result: AppResult<ScanResult>) {
+        let hwnd = self.hwnd.get();
+        let cancelled = self.finish_job();
+        if self.close_if_requested() {
+            return;
+        }
+        if cancelled {
+            self.set_status("中止しました");
+            return;
+        }
+        self.set_status(READY_STATUS);
+        let scan = match result {
+            Ok(scan) => scan,
+            Err(error) => {
+                message_box(hwnd, &worker::failure_text(&error), MB_OK | MB_ICONERROR);
+                return;
+            }
+        };
+        if scan.files.is_empty() {
+            message_box(
+                hwnd,
+                "未圧縮の PNG ファイルはありませんでした。",
+                MB_OK | MB_ICONINFORMATION,
+            );
+            return;
+        }
+        let text = {
+            let config = self.config.borrow();
+            format!(
+                "未圧縮の PNG ファイルが {} 枚 ({}) 見つかりました。\n［{}］に圧縮しますか？\n\n{}",
+                format_count(scan.files.len()),
+                format_bytes(scan.total_bytes),
+                action_label(DropZone::Lossless, &config),
+                if config.compress_replace_original {
+                    "元ファイルはごみ箱へ移動します。"
+                } else {
+                    "元ファイルは残します。"
+                }
+            )
+        };
+        if message_box(hwnd, &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            self.start_zone(DropZone::Lossless, scan.files);
+        }
+    }
+
+    fn on_finished(&self, result: AppResult<BatchSummary>) {
+        let hwnd = self.hwnd.get();
+        let flagged = self.finish_job();
+        if self.close_if_requested() {
+            return;
+        }
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(AppError::Cancelled) => {
+                let summary = self.progress.borrow().summary.clone();
+                self.set_status(worker::finished_status(&summary, true));
+                return;
+            }
+            Err(error) => {
+                self.set_status("処理を完了できませんでした");
+                message_box(hwnd, &worker::failure_text(&error), MB_OK | MB_ICONERROR);
+                return;
+            }
+        };
+        let cancelled = flagged && self.progress.borrow().completed < summary.total;
+        self.set_status(worker::finished_status(&summary, cancelled));
+        let report = worker::problem_report(&summary);
+        {
+            let mut progress = self.progress.borrow_mut();
+            if !cancelled {
+                progress.completed = summary.total;
+            }
+            progress.summary = summary;
+        }
+        self.invalidate_footer();
+        if let Some(report) = report {
+            message_box(hwnd, &report, MB_OK | MB_ICONWARNING);
+        }
+    }
+
+    fn confirm_initial_paths(&self) {
+        let paths = self.initial_paths.take();
+        if paths.is_empty() {
+            return;
+        }
+        let zone = match self.tab.get() {
+            Tab::Compress => DropZone::Lossless,
+            Tab::Restore => DropZone::Restore,
+        };
+        let text = format!(
+            "{} 個の項目が渡されました。\n現在選択中のモード（{}）で処理しますか？",
+            format_count(paths.len()),
+            action_label(zone, &self.config.borrow())
+        );
+        if message_box(self.hwnd.get(), &text, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            self.start_zone(zone, paths);
+        }
+    }
+
+    fn on_close(&self) {
+        let hwnd = self.hwnd.get();
+        if self.closing.get() {
+            return;
+        }
+        if self.is_busy() {
+            let answer = message_box(
+                hwnd,
+                "処理中です。中止して終了しますか？\n処理中のファイルが片付いてから終了します。",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            );
+            if answer != IDYES {
+                return;
+            }
+            // 確認中に処理が完了していれば、そのまま終了できる。
+            if self.is_busy() {
+                self.closing.set(true);
+                self.cancel_job();
+                return;
+            }
+        }
+        // SAFETY: hwnd は有効で、処理中のワーカースレッドはない。
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    fn on_destroy(&self) {
+        self.save_config();
+        // SAFETY: 登録したスレッドで解除してから、保持していた参照を返す。
+        unsafe {
+            RevokeDragDrop(self.hwnd.get());
+            self.drop_target.replace(None);
+            PostQuitMessage(0);
+        }
+    }
+
+    fn hit_test(&self, screen: POINT) -> Option<HitTarget> {
+        let mut pt = screen;
+        // SAFETY: pt はローカル変数。
+        unsafe { ScreenToClient(self.hwnd.get(), &mut pt) };
+        self.layout().hit_test(pt, self.tab.get())
+    }
+
+    /// メッセージボックスや設定ダイアログの表示中は、親ウィンドウが無効になっている。
+    fn accepts_drop(&self) -> bool {
+        // SAFETY: hwnd は有効なウィンドウ。
+        !self.is_busy() && unsafe { IsWindowEnabled(self.hwnd.get()) } != 0
+    }
+
+    fn drag_enter(&self, count: usize, pt: POINT) -> bool {
+        self.drag.replace(Some(Drag {
+            count,
+            target: None,
+            hover: HoverSwitch::new(Instant::now()),
+        }));
+        // カーソルを止めている間は DragOver の間隔が保証されないため、タイマーでも確認する。
+        // SAFETY: タイマーは end_drag で止める。
+        unsafe { SetTimer(self.hwnd.get(), HOVER_TIMER, HOVER_POLL_MS, None) };
+        self.drag_over(pt)
+    }
+
+    fn drag_over(&self, pt: POINT) -> bool {
+        let target = self.hit_test(pt);
+        let changed = match &mut *self.drag.borrow_mut() {
+            Some(drag) => std::mem::replace(&mut drag.target, target) != target,
+            None => return false,
+        };
+        if changed {
+            self.invalidate();
+        }
+        self.check_hover();
+        self.accepts_drop() && matches!(target, Some(HitTarget::Zone(_)))
+    }
+
+    fn check_hover(&self) {
+        let switch_to = match &mut *self.drag.borrow_mut() {
+            Some(drag) => drag
+                .hover
+                .update(drag.target, self.tab.get(), Instant::now()),
+            None => None,
+        };
+        if let Some(tab) = switch_to {
+            self.select_tab(tab);
+        }
+    }
+
+    fn end_drag(&self) {
+        // SAFETY: 動いていないタイマーを止めても失敗するだけ。
+        unsafe { KillTimer(self.hwnd.get(), HOVER_TIMER) };
+        self.drag.replace(None);
+        self.invalidate();
+    }
+
+    fn drop_paths(&self, paths: Vec<PathBuf>, pt: POINT) -> bool {
+        self.end_drag();
+        let Some(HitTarget::Zone(zone)) = self.hit_test(pt) else {
+            return false;
+        };
+        if !self.accepts_drop() {
+            return false;
+        }
+        // ドラッグ元のアプリを待たせないよう、処理の開始は Drop から戻った後に行う。
+        worker::post(
+            self.hwnd.get() as isize,
+            WM_DROPPED,
+            DropRequest { zone, paths },
+        );
+        true
+    }
+
+    fn paint(&self, dc: HDC) {
+        let mut client = RECT::default();
+        // SAFETY: client はローカル変数。
+        unsafe { GetClientRect(self.hwnd.get(), &mut client) };
+        let l = self.layout();
+        let fonts = self.fonts.borrow();
+        paint_buffered(dc, &client, |canvas| {
+            canvas.fill(&client, WHITE);
+            canvas.fill(&l.header_line, LINE);
+            let label = |text: &str, rc: &RECT| canvas.text(text, &fonts.normal, TEXT, rc, DT_LEFT);
+            match self.tab.get() {
+                Tab::Compress => {
+                    label("出力形式:", &l.format_label);
+                    self.paint_zone(
+                        canvas,
+                        &fonts,
+                        DropZone::Lossless,
+                        &l.zone_lossless,
+                        l.zone_lossless.bottom,
+                    );
+                    self.paint_zone(
+                        canvas,
+                        &fonts,
+                        DropZone::Lossy,
+                        &l.zone_lossy,
+                        l.quality.top,
+                    );
+                    label("品質:", &l.quality_label);
+                }
+                Tab::Restore => {
+                    self.paint_zone(
+                        canvas,
+                        &fonts,
+                        DropZone::Restore,
+                        &l.zone_restore,
+                        l.zone_restore.bottom,
+                    );
+                    label("元ファイルの扱い", &l.original_label);
+                    label("メタデータの扱い", &l.metadata_label);
+                }
+            }
+            self.paint_footer(canvas, &fonts, &l);
+        });
+    }
+
+    /// `text_bottom` より下はコントロールの領域として空けておく。
+    fn paint_zone(
+        &self,
+        canvas: &Canvas,
+        fonts: &Fonts,
+        zone: DropZone,
+        rc: &RECT,
+        text_bottom: i32,
+    ) {
+        let (style, title, lines) = match zone {
+            DropZone::Lossless => (
+                &LOSSLESS_STYLE,
+                "可逆圧縮",
+                [
+                    "（画質劣化なし・標準）",
+                    "ファイル / フォルダをここにドロップ",
+                ],
+            ),
+            DropZone::Lossy => (
+                &LOSSY_STYLE,
+                "非可逆圧縮",
+                ["（容量優先・不可逆）", "選んだ画像をここにドロップ"],
+            ),
+            DropZone::Restore => (
+                &RESTORE_STYLE,
+                "PNG に戻す",
+                [
+                    ".webp / .jxl ファイルやフォルダをここにドロップ",
+                    "（ごみ箱に元画像があれば無劣化復元）",
+                ],
+            ),
+        };
+        let drag = self.drag.borrow();
+        let dragged = drag
+            .as_ref()
+            .filter(|d| d.target == Some(HitTarget::Zone(zone)))
+            .map(|d| d.count);
+        let hot = dragged.is_some() && self.accepts_drop();
+
+        let (background, border, width) = if hot {
+            (style.hot_background, style.hot_border, self.scaled(3))
+        } else {
+            (style.background, style.border, self.scaled(1).max(1))
+        };
+        canvas.round_rect(rc, background, border, width, self.scaled(8));
+
+        let title_height = self.scaled(30);
+        let line_height = self.scaled(20);
+        let top = (rc.top + text_bottom - title_height - line_height * 2) / 2;
+        let row = |offset: i32, height: i32| {
+            rect(
+                rc.left + self.scaled(8),
+                top + offset,
+                rc.right - self.scaled(8),
+                top + offset + height,
+            )
+        };
+        let title_color = if hot { style.hot_border } else { TEXT };
+        canvas.text(
+            title,
+            &fonts.title,
+            title_color,
+            &row(0, title_height),
+            DT_CENTER,
+        );
+        if let Some(count) = dragged {
+            let (text, color) = if hot {
+                (
+                    drop_preview(count, zone, &self.config.borrow()),
+                    style.hot_border,
+                )
+            } else {
+                ("処理中のため、いまはドロップできません".to_owned(), SUBTEXT)
+            };
+            canvas.text(
+                &text,
+                &fonts.bold,
+                color,
+                &row(title_height, line_height * 2),
+                DT_CENTER,
+            );
+        } else {
+            for (index, line) in lines.iter().enumerate() {
+                canvas.text(
+                    line,
+                    &fonts.normal,
+                    SUBTEXT,
+                    &row(title_height + line_height * index as i32, line_height),
+                    DT_CENTER,
+                );
+            }
+        }
+    }
+
+    fn paint_footer(&self, canvas: &Canvas, fonts: &Fonts, l: &Layout) {
+        let line = rect(
+            l.footer.left,
+            l.footer.top,
+            l.footer.right,
+            l.footer.top + self.scaled(1).max(1),
+        );
+        canvas.fill(&line, LINE);
+
+        let progress = self.progress.borrow();
+        let bar = &l.progress_bar;
+        canvas.fill(bar, rgb(0xE3E8EE));
+        if progress.summary.total > 0 {
+            let done = progress.completed.min(progress.summary.total) as i64;
+            let width = i64::from(bar.right - bar.left) * done / progress.summary.total as i64;
+            canvas.fill(
+                &rect(bar.left, bar.top, bar.left + width as i32, bar.bottom),
+                ACCENT,
+            );
+        }
+        canvas.text(
+            &progress.text(),
+            &fonts.normal,
+            TEXT,
+            &l.progress_text,
+            DT_LEFT,
+        );
+        let status = if self.is_busy() {
+            &l.status_busy
+        } else {
+            &l.status
+        };
+        canvas.text(&self.status.borrow(), &fonts.normal, TEXT, status, DT_LEFT);
+    }
+
+    fn draw_button(&self, item: &DRAWITEMSTRUCT) {
+        let fonts = self.fonts.borrow();
+        let id = item.CtlID as i32;
+        let rc = &item.rcItem;
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        let disabled = item.itemState & ODS_DISABLED != 0;
+        let focused = item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+        let radius = self.scaled(4);
+        let color = if disabled { DISABLED_TEXT } else { TEXT };
+        let framed = |canvas: &Canvas, active: bool| {
+            let fill = if pressed {
+                rgb(0xD8E3EE)
+            } else if active {
+                ACCENT_LIGHT
+            } else {
+                WHITE
+            };
+            let border = if active { ACCENT } else { rgb(0xB4BEC8) };
+            canvas.round_rect(rc, fill, border, self.scaled(1).max(1), radius);
+        };
+
+        paint_buffered(item.hDC, rc, |canvas| {
+            canvas.fill(rc, WHITE);
+            match id {
+                ID_TAB_COMPRESS | ID_TAB_RESTORE => {
+                    let (tab, text) = if id == ID_TAB_COMPRESS {
+                        (Tab::Compress, "圧縮する")
+                    } else {
+                        (Tab::Restore, "PNG に戻す")
+                    };
+                    if self.tab.get() == tab {
+                        canvas.text(text, &fonts.bold, ACCENT, rc, DT_CENTER);
+                        let underline =
+                            rect(rc.left, rc.bottom - self.scaled(3), rc.right, rc.bottom);
+                        canvas.fill(&underline, ACCENT);
+                    } else {
+                        canvas.text(text, &fonts.bold, SUBTEXT, rc, DT_CENTER);
+                    }
+                }
+                ID_TOPMOST => {
+                    let active = self.config.borrow().always_on_top;
+                    framed(canvas, active);
+                    let color = if active { ACCENT } else { SUBTEXT };
+                    let split = rc.left + self.scaled(32);
+                    canvas.text(
+                        "📌",
+                        &fonts.symbol,
+                        color,
+                        &rect(rc.left + self.scaled(6), rc.top, split, rc.bottom),
+                        DT_CENTER,
+                    );
+                    canvas.text(
+                        "最前面",
+                        &fonts.normal,
+                        color,
+                        &rect(split, rc.top, rc.right - self.scaled(6), rc.bottom),
+                        DT_CENTER,
+                    );
+                }
+                ID_INFO => {
+                    let color = if pressed { TEXT } else { ACCENT };
+                    canvas.text("ⓘ", &fonts.symbol, color, rc, DT_CENTER);
+                }
+                ID_SETTINGS => {
+                    framed(canvas, false);
+                    canvas.text("⚙", &fonts.symbol, color, rc, DT_CENTER);
+                }
+                ID_COMPRESS_ALL => {
+                    framed(canvas, !disabled);
+                    let color = if disabled { DISABLED_TEXT } else { ACCENT };
+                    canvas.text("全部圧縮する", &fonts.normal, color, rc, DT_CENTER);
+                }
+                _ => {
+                    framed(canvas, false);
+                    canvas.text("中止", &fonts.normal, color, rc, DT_CENTER);
+                }
+            }
+            if focused {
+                let inset = self.scaled(3);
+                canvas.focus_rect(&rect(
+                    rc.left + inset,
+                    rc.top + inset,
+                    rc.right - inset,
+                    rc.bottom - inset,
+                ));
+            }
+        });
+    }
+}
+
+const WEBP_PRESETS: [(&str, u8); 3] = [("高画質", 92), ("標準", 85), ("小容量", 75)];
+const JXL_PRESETS: [(&str, f32); 3] = [("高画質", 0.5), ("標準", 1.0), ("小容量", 2.0)];
+
+fn quality_text(config: &AppConfig) -> String {
+    match config.output_format {
+        OutputFormat::WebP => format!("q={}", config.webp_lossy_quality),
+        OutputFormat::Jxl => format!("d={:?}", config.jxl_lossy_distance),
+    }
+}
+
+/// 品質コンボボックスの項目と選択位置。
+/// 設定ファイルでプリセット以外の値が指定されていれば、末尾に「カスタム」として加える。
+fn quality_items(config: &AppConfig) -> (Vec<String>, usize) {
+    let (mut labels, selected): (Vec<String>, _) = match config.output_format {
+        OutputFormat::WebP => (
+            WEBP_PRESETS
+                .iter()
+                .map(|(name, q)| format!("{name} (q={q})"))
+                .collect(),
+            WEBP_PRESETS
+                .iter()
+                .position(|(_, q)| *q == config.webp_lossy_quality),
+        ),
+        OutputFormat::Jxl => (
+            JXL_PRESETS
+                .iter()
+                .map(|(name, d)| format!("{name} (d={d:?})"))
+                .collect(),
+            JXL_PRESETS
+                .iter()
+                .position(|(_, d)| (d - config.jxl_lossy_distance).abs() < 0.001),
+        ),
+    };
+    let selected = selected.unwrap_or_else(|| {
+        labels.push(format!("カスタム ({})", quality_text(config)));
+        labels.len() - 1
+    });
+    (labels, selected)
+}
+
+/// 「カスタム」の位置が選ばれた場合は、現在の値をそのまま使う。
+fn select_quality(config: &mut AppConfig, index: usize) {
+    match config.output_format {
+        OutputFormat::WebP => {
+            if let Some((_, quality)) = WEBP_PRESETS.get(index) {
+                config.webp_lossy_quality = *quality;
+            }
+        }
+        OutputFormat::Jxl => {
+            if let Some((_, distance)) = JXL_PRESETS.get(index) {
+                config.jxl_lossy_distance = *distance;
+            }
+        }
+    }
+}
+
+fn action_label(zone: DropZone, config: &AppConfig) -> String {
+    let format = config.output_format.display_name();
+    match zone {
+        DropZone::Lossless => format!("可逆 {format}"),
+        DropZone::Lossy => format!("非可逆 {format} ({})", quality_text(config)),
+        DropZone::Restore => "PNG に戻す".into(),
+    }
+}
+
+fn drop_preview(count: usize, zone: DropZone, config: &AppConfig) -> String {
+    let suffix = match zone {
+        DropZone::Lossless | DropZone::Lossy => "に変換",
+        DropZone::Restore => "",
+    };
+    format!(
+        "{} 個の項目を［{}］{suffix}",
+        format_count(count),
+        action_label(zone, config)
+    )
+}
+
+fn original_action(replace: bool) -> OriginalFileAction {
+    if replace {
+        OriginalFileAction::Trash
+    } else {
+        OriginalFileAction::Keep
+    }
+}
+
+fn compress_options(config: &AppConfig, mode: CompressionMode) -> CompressOptions {
+    CompressOptions {
+        format: config.output_format,
+        mode,
+        webp_quality: f32::from(config.webp_lossy_quality),
+        jxl_distance: config.jxl_lossy_distance,
+        original_action: original_action(config.compress_replace_original),
+        write_jsonl: config.write_metadata_jsonl,
+        ..CompressOptions::default()
+    }
+}
+
+fn restore_options(config: &AppConfig) -> RestoreOptions {
+    RestoreOptions {
+        original_action: original_action(config.restore_replace_original),
+        keep_metadata: config.restore_keep_metadata,
+        write_jsonl: config.write_metadata_jsonl,
+        ..RestoreOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hovering_an_inactive_tab_switches_after_300ms() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let restore = Some(HitTarget::Tab(Tab::Restore));
+        let mut hover = HoverSwitch::new(start);
+
+        assert_eq!(hover.update(restore, Tab::Compress, at(0)), None);
+        assert_eq!(hover.update(restore, Tab::Compress, at(299)), None);
+        assert_eq!(hover.update(None, Tab::Compress, at(310)), None);
+        assert_eq!(hover.update(restore, Tab::Compress, at(320)), None);
+        assert_eq!(hover.update(restore, Tab::Compress, at(619)), None);
+        assert_eq!(
+            hover.update(restore, Tab::Compress, at(620)),
+            Some(Tab::Restore)
+        );
+        assert_eq!(hover.update(restore, Tab::Restore, at(2000)), None);
+    }
+
+    #[test]
+    fn quality_presets_follow_output_format() {
+        let mut config = AppConfig::default();
+        let (labels, selected) = quality_items(&config);
+        assert_eq!(labels, ["高画質 (q=92)", "標準 (q=85)", "小容量 (q=75)"]);
+        assert_eq!(selected, 1);
+
+        config.output_format = OutputFormat::Jxl;
+        let (labels, selected) = quality_items(&config);
+        assert_eq!(labels, ["高画質 (d=0.5)", "標準 (d=1.0)", "小容量 (d=2.0)"]);
+        assert_eq!(selected, 1);
+
+        select_quality(&mut config, 2);
+        assert_eq!(config.jxl_lossy_distance, 2.0);
+        assert_eq!(config.webp_lossy_quality, 85);
+    }
+
+    #[test]
+    fn custom_quality_from_config_is_kept() {
+        let mut config = AppConfig {
+            webp_lossy_quality: 80,
+            ..AppConfig::default()
+        };
+        let (labels, selected) = quality_items(&config);
+        assert_eq!(labels[selected], "カスタム (q=80)");
+        select_quality(&mut config, selected);
+        assert_eq!(config.webp_lossy_quality, 80);
+    }
+
+    #[test]
+    fn drop_preview_describes_the_action() {
+        let mut config = AppConfig::default();
+        assert_eq!(
+            drop_preview(3, DropZone::Lossless, &config),
+            "3 個の項目を［可逆 WebP］に変換"
+        );
+        config.output_format = OutputFormat::Jxl;
+        assert_eq!(
+            drop_preview(1200, DropZone::Lossy, &config),
+            "1,200 個の項目を［非可逆 JPEG XL (d=1.0)］に変換"
+        );
+        assert_eq!(
+            drop_preview(2, DropZone::Restore, &config),
+            "2 個の項目を［PNG に戻す］"
+        );
+    }
+
+    #[test]
+    fn options_reflect_config() {
+        let config = AppConfig {
+            output_format: OutputFormat::Jxl,
+            jxl_lossy_distance: 0.5,
+            compress_replace_original: false,
+            restore_keep_metadata: false,
+            write_metadata_jsonl: false,
+            ..AppConfig::default()
+        };
+        let compress = compress_options(&config, CompressionMode::Lossy);
+        assert_eq!(compress.format, OutputFormat::Jxl);
+        assert_eq!(compress.jxl_distance, 0.5);
+        assert_eq!(compress.original_action, OriginalFileAction::Keep);
+        assert!(!compress.write_jsonl && !compress.force && !compress.dry_run);
+
+        let restore = restore_options(&config);
+        assert_eq!(restore.original_action, OriginalFileAction::Trash);
+        assert!(!restore.keep_metadata && restore.recycle_lookup && !restore.write_jsonl);
+    }
+}
